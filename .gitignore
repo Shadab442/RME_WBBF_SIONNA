@@ -8,21 +8,29 @@ __pycache__/
 *.npy
 
 results/*
-!results/verifications/
-!results/main/
+!results/tests/
+!results/rsrp-75_tx49_coverage_vs_time.png
+!results/rsrp-95_tx30_coverage_vs_time.png
 
-results/verifications/*
-!results/verifications/topology/
-!results/verifications/mobility/
-!results/verifications/tilt_effect/
-!results/verifications/antenna_pattern/
+results/tests/*
+!results/tests/phase1_topology/
+!results/tests/phase2_antenna_pattern/
+!results/tests/phase2_tilt_effect/
+!results/tests/phase2_tilt_sensitivity/
+!results/tests/phase3_ue_mobility/
+!results/tests/phase4_region_info/
 
-results/verifications/*/*
-!results/verifications/topology/hex_topology.png
-!results/verifications/mobility/initial_positions.png
-!results/verifications/mobility/rpgm_animation.gif
-!results/verifications/tilt_effect/tilt_effect.png
-!results/verifications/antenna_pattern/panel_pattern_3d_rectangular.png
-
-results/main/*
-!results/main/coverage_vs_time.png
+results/tests/*/*
+!results/tests/phase1_topology/hex_topology.png
+!results/tests/phase2_antenna_pattern/element_pattern.png
+!results/tests/phase2_tilt_effect/tilt_effect.png
+!results/tests/phase2_tilt_sensitivity/flip_rate_summary.png
+!results/tests/phase2_tilt_sensitivity/rsrp_sinr_vs_distance_tilt.png
+!results/tests/phase2_tilt_sensitivity/own_tilt_by_region.png
+!results/tests/phase2_tilt_sensitivity/neighbor_tilt_factorial.png
+!results/tests/phase3_ue_mobility/ue_placement.png
+!results/tests/phase3_ue_mobility/cluster_hold_jump.png
+!results/tests/phase3_ue_mobility/los_persistence.png
+!results/tests/phase4_region_info/region_maps.png
+!results/tests/phase4_region_info/anchor_sampling_accuracy.png
+!results/tests/phase4_region_info/radio_map_accuracy.png

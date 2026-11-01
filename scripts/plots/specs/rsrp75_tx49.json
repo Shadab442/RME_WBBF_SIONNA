@@ -1,0 +1,19 @@
+{
+  "moving_average_window": 50,
+  "x_max": 900,
+  "y_axis": "ue_count",
+  "num_ut": 600,
+  "legend": {"loc": "lower right", "fontsize": 9},
+  "figures": [
+    {
+      "title": null,
+      "out_name": "rsrp-75_tx49_coverage_vs_time",
+      "series": [
+        {"label": "DRL (100% Anchor)", "subdir": "main_rsrp-75_tx49_gnss1_ignss1", "column": "coverage_drl", "color": "tab:blue"},
+        {"label": "DRL (20% Anchor + Radio Map)", "subdir": "main_rsrp-75_tx49_radio_map", "column": "coverage_drl", "color": "tab:purple"},
+        {"label": "DRL (20% Anchor, No Radio Map)", "subdir": "main_rsrp-75_tx49", "column": "coverage_drl", "color": "tab:green"},
+        {"label": "Adaptive Legacy", "subdir": "main_rsrp-75_tx49", "column": "coverage_adaptive_legacy", "color": "tab:orange"}
+      ]
+    }
+  ]
+}

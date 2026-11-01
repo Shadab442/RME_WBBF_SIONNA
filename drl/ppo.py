@@ -1,32 +1,11 @@
-"""PPO: one fully separate continuous-action PPO learner (own actor,
-critic, optimizer, on-policy rollout buffer) per sector -- no parameter
-sharing, matching Dqn's own MARL convention (see drl/dqn.py's module
-docstring). The only structural difference from Dqn: PPO is on-policy, so
-it keeps a small per-sector rollout buffer (plain list, cleared after every
-update) instead of Dqn's off-policy ReplayBuffer, and updates in a batch
-every `rollout_length` decisions rather than one gradient step per observe()
-call.
+"""Independent per-sector PPO learners with Gaussian actors and value critics.
 
-Action representation: TiltPolicy.act() still returns one INT tilt index
-per sector, exactly like Dqn/RandomPolicy -- but here the index comes from
-floor-quantizing a continuous sample from a per-sector Gaussian actor onto
-`action_grid_deg` (typically a much finer grid than Dqn's own
-downtilt_sweep_deg -- see SimulationEngine's drl_action_grid_deg), not from
-an argmax over a small discrete action head. The underlying Gaussian policy
-is trained on the RAW pre-quantization sample (log_prob evaluated there);
-quantization is treated as a fixed post-processing step outside the
-differentiable sampling path, the standard/simplest treatment for a
-continuous policy whose action is discretized before being applied.
+Actions are continuous tilt samples, clamped and floor-quantized to the
+configured grid. Training uses the raw samples and their Gaussian log
+probabilities. Each sector updates after rollout_length decisions.
 
-model="wesn" (this codebase's default for BOTH Dqn and Ppo): actor/critic
-are Wesn networks (algorithm/gradient_based_wesn.py) reading a window of
-this sector's own last sequence_length real observations, exactly like
-Dqn's own wesn model -- see _build_state. A small per-sector ReplayBuffer
-(history_buffers) supplies that window via its .recent() method ONLY;
-unlike Dqn's own buffers, these are never sampled from (PPO is on-policy,
-trained from self.rollouts below, not off-policy replay) -- reused purely
-because it already implements the exact windowing Dqn's own _build_state
-relies on, not for its replay-sampling capability.
+MLP backbones use single observations; WESN backbones use observation
+windows. ReplayBuffer supplies history only; training uses on-policy rollouts.
 """
 
 import random
@@ -46,9 +25,7 @@ logger = get_logger(__name__)
 
 
 class GaussianActor(nn.Module):
-    """Mean from an injected backbone network (Mlp or Wesn, output_size=1);
-    log_std is a separate learned scalar parameter (state-independent) --
-    the common simple-PPO default, not a second network output."""
+    """Gaussian actor with a backbone mean and a learned, state-independent log standard deviation."""
 
     def __init__(self, mean_net: nn.Module, init_log_std: float):
         super().__init__()
@@ -85,38 +62,18 @@ class Ppo(TiltPolicy):
         device: str = "cpu",
         expose_diagnostics: bool = False,
     ):
-        """
-        :param action_grid_deg: [num_actions] ascending, evenly-spaced
-            candidate tilts [deg] -- act()'s raw continuous sample is
-            clamped to [action_grid_deg[0], action_grid_deg[-1]] then
-            floor-quantized to this grid's own spacing; the returned index
-            is this grid's index, NOT necessarily the same grid Dqn/
-            AdaptiveLegacy use (see SimulationEngine.drl_action_grid_deg).
-        :param model: "mlp" | "wesn" -- same two options and same meaning
-            as Dqn's own model param (see drl/dqn.py): mlp is a stateless
-            per-sample backbone (hidden_sizes only); wesn reads a WINDOW of
-            this sector's own last sequence_length real observations (see
-            _build_state), giving the actor/critic short-term memory across
-            a sector's own decision history, which plain mlp lacks.
-        :param sequence_length: wesn only -- window length (in this
-            sector's own real decisions) fed through the reservoir each
-            act()/learn() call -- same meaning as Dqn's own param.
-        :param wesn: dict of Wesn kwargs (units, connectivity, leaky,
-            spectral_radius, win_len, mlp_hidden_sizes, mlp_position) --
-            wesn only, same as Dqn's own param.
-        :param rollout_length: decisions collected per sector before that
-            sector's own PPO update runs (and its buffer clears) --
-            on-policy, unlike Dqn's per-observe() training from a replay
-            buffer.
-        :param epochs_per_update, minibatch_size: standard clipped-
-            surrogate PPO update over the just-collected rollout.
-        :param init_log_std: starting value for each sector's own learned
-            (state-independent) log_std parameter.
-        :param expose_diagnostics: accepted for factory-signature parity
-            with Dqn; PPO doesn't currently populate last_decision_info
-            (no q_values-shaped concept to expose) -- diagnostics logging
-            degrades gracefully (see DrlDiagnosticsLogger.log_decision's
-            own decision_info=None handling).
+        """Configure per-sector actors, critics, and on-policy rollouts.
+
+        :param action_grid_deg: ascending, evenly spaced tilt values [deg]; raw
+            actions are clamped and floor-quantized to indices in this grid.
+        :param model: "mlp" for single observations or "wesn" for windows.
+        :param sequence_length: WESN window length in per-sector decisions.
+        :param wesn: keyword arguments forwarded to Wesn.
+        :param rollout_length: decisions collected per sector before an update.
+        :param epochs_per_update, minibatch_size: rollout optimization settings.
+        :param init_log_std: initial learned Gaussian log standard deviation.
+        :param expose_diagnostics: accepted for factory compatibility; PPO does not
+            populate last_decision_info.
         """
         super().__init__()
 
@@ -164,24 +121,16 @@ class Ppo(TiltPolicy):
             for actor, critic in zip(self.actors, self.critics)
         ]
 
-        # Per-sector windowing history for _build_state -- ReplayBuffer
-        # reused ONLY for its .recent() method (see module docstring);
-        # small fixed capacity since .recent() never reads more than
-        # sequence_length-1 entries back regardless of how large this is.
+        # Per-sector observation history for WESN windows; never sampled for training.
         buffer_sequence_length = sequence_length if model == "wesn" else None
         history_capacity = max(sequence_length * 4, 64)
         self.history_buffers = [ReplayBuffer(history_capacity, self.rng, sequence_length=buffer_sequence_length)
                                 for _ in range(num_sectors)]
 
-        # One open (act() -> observe()) transition per sector at a time,
-        # same alternation invariant RLTiltController already relies on for
-        # Dqn's own replay-buffer bookkeeping (decide() then learn() every
-        # turn, never two opens before a close).
+        # At most one pending act() -> observe() transition per sector.
         self._pending = {}
-        # Per-sector on-policy rollout: list of (state, raw_action,
-        # log_prob, value, next_value, reward, done) tuples -- state is
-        # [features] (mlp) or [sequence_length, features] (wesn), the exact
-        # window act() used for that decision.
+        # Rollout tuples: (state, raw_action, log_prob, value, next_value, reward, done).
+        # State shape is [features] for MLP or [sequence_length, features] for WESN.
         self.rollouts = [[] for _ in range(num_sectors)]
 
         num_features_repr = (str(num_features_per_sector[0]) if len(set(num_features_per_sector)) == 1
@@ -199,13 +148,7 @@ class Ppo(TiltPolicy):
         return int(np.clip(idx, 0, self.num_actions - 1))
 
     def _build_state(self, sector, observations):
-        """The [1, ...] network input for `sector`, or None if a real
-        window can't be formed yet (wesn only -- fewer than
-        sequence_length-1 real observations buffered) -- mirrors Dqn's own
-        _build_state exactly (see drl/dqn.py), same warm-up-gap
-        convention: too little history means this decision falls back to
-        uniform random exploration (act()) and isn't learned from, same as
-        Dqn's replay-buffer-backed warm-up."""
+        """Build a batched sector input, or return None until the WESN history is complete."""
         if self.model == "wesn":
             buffer = self.history_buffers[sector]
             n_history = self.sequence_length - 1
@@ -220,11 +163,7 @@ class Ppo(TiltPolicy):
         return torch.as_tensor(observations[sector], dtype=torch.float32, device=self.device).unsqueeze(0)
 
     def _shift_window(self, state, next_observation):
-        """pending['state']'s window (numpy, no batch dim), advanced by one
-        real observation -- builds the bootstrap value's own input
-        directly from data already in hand, rather than depending on
-        observe()'s own later history_buffers.add() call having already
-        run this turn."""
+        """Advance the stored observation window to form the bootstrap input."""
         if self.model == "wesn":
             return np.concatenate([state[1:], np.asarray(next_observation, dtype=float)[None]], axis=0)
         return np.asarray(next_observation, dtype=float)
@@ -242,10 +181,7 @@ class Ppo(TiltPolicy):
 
             state_t = self._build_state(sector, observations)
             if state_t is None:
-                # wesn only: not enough buffered history yet for a real
-                # window -- uniform random exploration; no _pending entry,
-                # since there's no real log_prob/value for an action that
-                # didn't come from the current policy.
+                # WESN warm-up: choose a random tilt without adding an on-policy transition.
                 raw_deg = self.rng.uniform(self.theta_min, self.theta_max)
                 actions[sector] = self._quantize(raw_deg)
                 logger.debug("Ppo.act: buffer < sequence length, choosing random action")
@@ -259,8 +195,7 @@ class Ppo(TiltPolicy):
                     raw_action = dist.sample()
                     log_prob = float(dist.log_prob(raw_action).item())
                 else:
-                    # Deterministic eval: the actor's own mean, no
-                    # sampling -- same convention as Dqn's epsilon=0 greedy.
+                    # Use the actor mean during evaluation.
                     raw_action = mean
                     log_prob = None
                 raw_deg = float(raw_action.item())
@@ -285,12 +220,7 @@ class Ppo(TiltPolicy):
                 self._pending.pop(sector, None)
                 continue
 
-            # Keep the wesn windowing history current regardless of
-            # training -- same reasoning as Dqn's own unconditional
-            # buffer.add(): a stretch of eval-only calls shouldn't leave
-            # _build_state's window stale once training resumes. Cheap
-            # no-op consumer when model="mlp" (_build_state never reads
-            # history_buffers then).
+            # Keep observation history current during both training and evaluation.
             self.history_buffers[sector].add(observations[sector], actions[sector], rewards[sector],
                                              next_observations[sector], float(terminal))
 
@@ -300,9 +230,7 @@ class Ppo(TiltPolicy):
 
             pending = self._pending.pop(sector, None)
             if pending is None:
-                # act() wasn't called with training=True for this sector
-                # this turn (e.g. it held its default action, or its
-                # window wasn't warmed up yet) -- nothing real to credit.
+                # No training action was recorded for this sector.
                 continue
 
             with torch.no_grad():
@@ -334,7 +262,7 @@ class Ppo(TiltPolicy):
         rewards = np.asarray(rewards, dtype=float)
         dones = np.asarray(dones, dtype=float)
 
-        # GAE advantages + returns (critic's own regression target).
+        # Generalized advantage estimates and critic targets
         advantages = np.zeros(len(buf), dtype=float)
         gae = 0.0
         for t in reversed(range(len(buf))):

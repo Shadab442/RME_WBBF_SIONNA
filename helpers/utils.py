@@ -1,23 +1,4 @@
-"""Shared I/O-adjacent helpers
-
-Config loading: config.yaml is grouped by topic (topology, antenna, channel,
-kpi, mobility, simulation, algorithms), plus one top-level section per
-script that needs its own extra parameters. load_config() returns the whole
-nested dict as-is -- callers index into the topic they need
-(cfg["topology"]["scenario"]) or their own script section.
-
-Visualization: Sionna's own sionna.sys.topology.HexGrid.show() already draws
-the hexagon and sector geometry -- but it doesn't plot UE positions.
-
-:param grid: A :class:`~sionna.sys.topology.HexGrid` -- either
-    ``CellularTopology.grid`` or one from Sionna's own
-    ``gen_hexgrid_topology(..., return_grid=True)``; both work identically here
-    since only ``grid.show()`` is used.
-:param ut_loc: UE positions, shape ``[num_ut, 2 or 3]`` (no batch dimension --
-    index into a batch yourself before calling, e.g. ``ut_loc[0]``).
-:param colors: optional per-UE color values (e.g. a group/cluster index),
-    passed straight to ``scatter(..., c=colors, cmap="tab10")``.
-"""
+"""Configuration loading, logging, simulation plots, and mobility animations."""
 
 import logging
 import math
@@ -37,18 +18,14 @@ def load_config() -> dict:
         return yaml.safe_load(f)
 
 
-# Between INFO (20) and DEBUG (10) -- entry/exit of a repo-level function or
-# computational block, one step more granular than INFO's "major stage"
-# without the per-logical-block detail of DEBUG.
+# Function-level tracing between INFO (20) and DEBUG (10).
 FUNCTION = 15
 logging.addLevelName(FUNCTION, "FUNCTION")
 
 
 def _log_function(self, message, *args, **kwargs):
     if self.isEnabledFor(FUNCTION):
-        # stacklevel=2: attribute the log record to logger.function()'s
-        # CALLER, not this wrapper -- otherwise %(funcName)s/%(name)s would
-        # always say "_log_function" instead of the real function.
+        # Attribute log records to the caller of this wrapper.
         kwargs.setdefault("stacklevel", 2)
         self._log(FUNCTION, message, args, **kwargs)
 
@@ -57,21 +34,11 @@ logging.Logger.function = _log_function
 
 
 class RepoLogging:
-    """Centralized logging configuration for this repo: one shared
-    handler/format/level on the root logger, configured ONCE by each
-    entry-point script's argparse (see add_argument()/configure()) --
-    every other module just calls ``logger = get_logger(__name__)`` and
-    logs, with no per-module setup.
+    """Configure shared root logging once per entry point.
 
-    Levels (see config.yaml-adjacent docs / CLI --log-level):
-        WARNING (30) -- abnormal but recoverable: suspicious values,
-            fallbacks, numerical issues.
-        INFO    (20) -- high-level experiment/simulation progress,
-            configuration, selected methods, major stages, saved outputs.
-        FUNCTION(15) -- entry/exit of important repo-level functions and
-            computational blocks.
-        DEBUG   (10) -- detailed diagnostics: shapes, intermediate
-            SINR/power values, indexing, scheduler outputs, numerical stats.
+    Levels: WARNING (30) for recoverable issues, INFO (20) for progress,
+    FUNCTION (15) for function/block tracing, and DEBUG (10) for detailed diagnostics.
+    Modules obtain their logger through get_logger(__name__).
     """
 
     LEVELS = {"WARNING": logging.WARNING, "INFO": logging.INFO,
@@ -80,17 +47,10 @@ class RepoLogging:
 
     @classmethod
     def configure(cls, level: str = "INFO", overrides: dict = None) -> None:
-        """Attach one formatted StreamHandler to the root logger (once per
-        process) and set its level -- call this exactly once, at each
-        entry-point script's startup, before constructing anything.
+        """Configure the root level and install a shared handler once.
 
-        :param overrides: {logger_name: level_name}, e.g.
-            {"helpers.kpi_manager": "DEBUG"} -- gives that module (and
-            anything under it) its OWN level, independent of `level`, so
-            one file can run more (or less) verbose than the rest without
-            paying for full-repo DEBUG output. The handler itself has no
-            level filter, so an override can go either more or less verbose
-            than the root in either direction.
+        :param overrides: optional {logger_name: level_name} per-module levels.
+            The handler remains unfiltered so overrides can be more or less verbose.
         """
         if not cls._configured:
             handler = logging.StreamHandler()
@@ -106,10 +66,7 @@ class RepoLogging:
 
     @staticmethod
     def add_argument(parser) -> None:
-        """Adds --log-level {WARNING,INFO,FUNCTION,DEBUG} (default INFO) and
-        repeatable --log-level-override MODULE=LEVEL to an
-        argparse.ArgumentParser -- pass the latter's parsed list through
-        parse_overrides() before handing it to configure()."""
+        """Add --log-level and repeatable --log-level-override MODULE=LEVEL arguments."""
         parser.add_argument("--log-level", choices=list(RepoLogging.LEVELS), default="INFO",
                             help="Logging verbosity (default: INFO).")
         parser.add_argument("--log-level-override", action="append", default=[], metavar="MODULE=LEVEL",
@@ -118,9 +75,7 @@ class RepoLogging:
 
     @staticmethod
     def parse_overrides(raw_overrides: list) -> dict:
-        """Turns ["helpers.kpi_manager=DEBUG", ...] (as collected by
-        --log-level-override) into {"helpers.kpi_manager": "DEBUG", ...}
-        for configure()'s `overrides`."""
+        """Parse MODULE=LEVEL entries into the logger-level mapping used by configure()."""
         overrides = {}
         for item in raw_overrides:
             name, sep, level = item.partition("=")
@@ -138,9 +93,7 @@ def get_logger(name: str) -> logging.Logger:
 logger = get_logger(__name__)
 
 
-# Enough visually-distinct colors for any realistic num_site_colors * 3
-# (sector-within-site) combinations -- a hex grid's site-adjacency graph
-# rarely needs more than 3-4 colors even for many rings, so 4*3=12 covers it.
+# Palette for combinations of site colors and three sectors per site.
 _SECTOR_COLOR_PALETTE = [
     "tab:blue", "tab:orange", "tab:green", "tab:red", "tab:purple",
     "tab:brown", "tab:pink", "tab:gray", "tab:olive", "tab:cyan",
@@ -149,19 +102,14 @@ _SECTOR_COLOR_PALETTE = [
 
 
 def greedy_graph_coloring(adjacent: np.ndarray) -> np.ndarray:
-    """Welsh-Powell greedy graph coloring: any two adjacent nodes always get
-    different color indices, using only as many colors as the graph's
-    structure actually requires (not a hardcoded/generous count) -- e.g. 3
-    for a single ring's wheel-shaped site graph regardless of how many
-    total nodes there are further out.
+    """Assign colors greedily in descending vertex-degree order.
 
-    :param adjacent: [num_nodes, num_nodes] bool, symmetric, diagonal False.
-    :output: [num_nodes] int array of 0-based color indices.
+    :param adjacent: [num_nodes, num_nodes] symmetric bool adjacency, diagonal False.
+    :output: [num_nodes] zero-based color indices; adjacent nodes differ.
     """
     num_nodes = adjacent.shape[0]
     colors = -np.ones(num_nodes, dtype=int)
-    # Color highest-degree nodes first -- tends to need fewer total colors
-    # than a naive index-order pass.
+    # Color higher-degree vertices first.
     order = np.argsort(-adjacent.sum(axis=1))
     for node in order:
         used_by_neighbors = set(colors[adjacent[node]].tolist()) - {-1}
@@ -173,17 +121,10 @@ def greedy_graph_coloring(adjacent: np.ndarray) -> np.ndarray:
 
 
 def compute_site_coloring(site_loc) -> np.ndarray:
-    """Greedy graph coloring of sites by adjacency (nearest-neighbor
-    spacing), so any two adjacent sites always get different color indices
-    -- a proper map coloring, not an attempt at NUM_SITES globally-unique
-    colors (which stops scaling once there are more sites than a palette
-    has distinct entries; a coloring only ever needs as many colors as the
-    adjacency graph's structure actually requires -- 3 for a single ring's
-    wheel-shaped site graph, regardless of how many total sites there are
-    further out).
+    """Color the nearest-neighbor site graph so adjacent sites differ.
 
-    :param site_loc: [num_sites, 2] (x, y) site positions.
-    :output: [num_sites] int array of 0-based color indices.
+    :param site_loc: [num_sites, 2] site coordinates.
+    :output: [num_sites] zero-based color indices.
     """
     site_loc_np = site_loc.detach().cpu().numpy() if hasattr(site_loc, "detach") else np.asarray(site_loc)
     dist = np.linalg.norm(site_loc_np[:, None, :] - site_loc_np[None, :, :], axis=-1)
@@ -194,18 +135,13 @@ def compute_site_coloring(site_loc) -> np.ndarray:
 
 
 def compute_sector_index(xy, site_xy, num_sectors_per_site: int = 3) -> np.ndarray:
-    """Which of a site's num_sectors_per_site angular wedges each point in
-    xy falls into, purely by direction from site_xy -- matches
-    CellularTopology's sector_yaws convention (boresights at 60/180/300 deg
-    for the standard 3-sector case, so wedge 0 spans [0, 120) centered on
-    60 deg, etc.), for a geometric "which sector is this near" grouping
-    when there's no actual RF attachment computed (e.g. verify_mobility.py,
-    which is pure geometry).
+    """Assign points to angular sectors around their matched sites.
 
-    :param xy: [N, 2] points.
-    :param site_xy: [N, 2] each point's own site position (already matched
-        to its nearest site by the caller).
-    :output: [N] int array in [0, num_sectors_per_site).
+    Uses the standard boresight convention (60/180/300 degrees for three
+    sectors), independently of radio attachment.
+
+    :param xy, site_xy: [N, 2] points and corresponding site positions.
+    :output: [N] indices in [0, num_sectors_per_site).
     """
     xy_np = np.asarray(xy)
     site_xy_np = np.asarray(site_xy)
@@ -216,19 +152,11 @@ def compute_sector_index(xy, site_xy, num_sectors_per_site: int = 3) -> np.ndarr
 
 
 def compute_cell_colors(xy, site_loc, num_sectors_per_site: int = 3):
-    """Per-point color, combining site coloring (adjacent sites always
-    differ) with sector-within-site index (the num_sectors_per_site
-    co-located sectors always differ from each other) -- so any two
-    geometrically adjacent cells, whether they're different sectors of the
-    SAME site or sectors of two neighboring sites, always get different
-    colors, without needing to compute which specific sectors face each
-    other across a site boundary.
+    """Color points by nearest-site graph color and angular sector index.
 
-    :param xy: [N, 2] points to color (e.g. cluster reference points).
-    :param site_loc: [num_sites, 2] site positions.
-    :output: (colors, nearest_site_idx) -- colors is a length-N list of
-        matplotlib color strings; nearest_site_idx is [N] int array, e.g.
-        for reuse in computing sector indices.
+    :param xy: [N, 2] points.
+    :param site_loc: [num_sites, 2] site coordinates.
+    :output: (colors, nearest_site_idx), a list of N color strings and [N] indices.
     """
     xy_np = np.asarray(xy)
     site_loc_np = site_loc.detach().cpu().numpy() if hasattr(site_loc, "detach") else np.asarray(site_loc)
@@ -243,23 +171,12 @@ def compute_cell_colors(xy, site_loc, num_sectors_per_site: int = 3):
 
 
 def add_cluster_ellipses(ax, cluster_centers, cluster_radius, edgecolors=None, **ellipse_kwargs):
-    """Draws one circle (an Ellipse with equal width/height) per cluster
-    center, radius ``cluster_radius`` -- the exact deviation_radius a
-    ReferencePointGroupMobility cluster was built with, not a statistical
-    fit to its (often just 2-3) member positions, which would be noisy and
-    could misleadingly exclude/include members by chance. Plain black
-    outlines by default (regardless of site/sector) unless ``edgecolors``
-    is given -- see ``compute_cell_colors`` for coloring the UEs
-    themselves instead.
+    """Draw fixed-radius cluster outlines.
 
-    :param cluster_centers: [num_clusters, 2] (x, y) -- e.g. a
-        ReferencePointGroupMobility's ``ref_xy``.
-    :param cluster_radius: shared radius [m] for every cluster's circle.
-    :param edgecolors: optional [num_clusters] sequence -- one outline
-        color PER cluster (e.g. to match each cluster's own member-point
-        color), overriding the uniform default/``edgecolor`` kwarg.
-    :output: list of the created Ellipse patches (e.g. to update their
-        ``.center`` per animation frame).
+    :param cluster_centers: [num_clusters, 2] center coordinates.
+    :param cluster_radius: shared outline radius [m].
+    :param edgecolors: optional per-cluster colors overriding the uniform edgecolor.
+    :output: list of Ellipse patches.
     """
     style = dict(fill=False, edgecolor="black", linewidth=1.0, alpha=0.6)
     style.update(ellipse_kwargs)
@@ -274,17 +191,18 @@ def add_cluster_ellipses(ax, cluster_centers, cluster_radius, edgecolors=None, *
 
 def plot_scenario(grid, ut_loc=None, colors=None, show_sectors: bool = True,
                   cluster_centers=None, cluster_radius=None, **grid_kwargs):
-    """Draws the hex grid (via HexGrid.show()), with UEs scattered on top if
-    given, and one circle per cluster if ``cluster_centers``/
-    ``cluster_radius`` are given (see ``add_cluster_ellipses``)."""
+    """Draw the hex grid with optional UE positions and cluster outlines.
+
+    ut_loc has shape [num_ut, 2 or 3]. colors, when supplied, contains literal
+    per-UE color specifications.
+    """
     fig = grid.show(show_sectors=show_sectors, **grid_kwargs)
     ax = fig.gca()
     if cluster_centers is not None:
         add_cluster_ellipses(ax, cluster_centers, cluster_radius)
     if ut_loc is not None:
         xy = ut_loc[:, :2].detach().cpu().numpy()
-        # colors, if given, is a list of literal color specs (e.g. from
-        # compute_cell_colors) -- no cmap involved.
+        # Use literal per-UE colors without a colormap.
         ax.scatter(xy[:, 0], xy[:, 1], c=colors, marker="x", label=None if colors is not None else "UE")
         if colors is None:
             ax.legend()
@@ -292,33 +210,25 @@ def plot_scenario(grid, ut_loc=None, colors=None, show_sectors: bool = True,
 
 
 def save_scenario(path: str, grid, ut_loc=None, colors=None, dpi: int = 150, **kwargs) -> None:
-    """Draws (via `plot_scenario`) and saves the figure to `path`, closing it
-    afterward -- the save/close boilerplate every caller was repeating."""
+    """Draw the scenario, save it to path, and close the figure."""
     fig = plot_scenario(grid, ut_loc, colors, **kwargs)
     fig.savefig(path, dpi=dpi, bbox_inches="tight")
     plt.close(fig)
 
 
 class LiveMetricsPlot:
-    """Reward/loss-vs-interval plot, redrawn and saved to disk every
-    update() call -- for watching a long (often headless/tmux) run's
-    training progress without waiting for it to finish or re-deriving it
-    from a live process.
+    """Save an updated reward/loss plot after each interval.
 
-    :ivar path: PNG path (re)written each update.
+    :ivar path: output PNG path, overwritten on update().
     """
 
     def __init__(self, out_dir: str, filename: str = "reward_loss_live.png", update_every: int = 1,
                 moving_average_window: int = 20, xlabel: str = "tilt control interval"):
-        """
-        :param moving_average_window: reward trace is dominated by per-
-            interval noise (see project discussion) -- the raw values are
-            still plotted (faint), but a trailing moving average (bold,
-            window-sized, shrinking near the start so early points aren't
-            dropped) is what's actually meant to be read for a trend.
-        :param xlabel: x-axis is whatever update()'s `interval` counts --
-            "tilt control interval" for the real pipeline, but e.g.
-            "episode" for a non-tilt-control caller (see tests/drl/).
+        """Configure the live progress plot.
+
+        :param moving_average_window: trailing window for the bold reward trend;
+            shrinks near the start. Raw rewards remain visible as a faint trace.
+        :param xlabel: label describing the interval/episode counter.
         """
         self.path = os.path.join(out_dir, filename)
         self.update_every = update_every
@@ -339,9 +249,7 @@ class LiveMetricsPlot:
 
     @staticmethod
     def _moving_average(values: list, window: int) -> np.ndarray:
-        """Trailing moving average with a shrinking window near the start
-        (index i averages over [max(0, i-window+1), i], not just the first
-        `window` points), so the line is defined from interval 0 on."""
+        """Compute trailing means over [max(0, i-window+1), i] for each index i."""
         values = np.asarray(values, dtype=float)
         return np.array([values[max(0, i - window + 1):i + 1].mean() for i in range(len(values))])
 
@@ -373,9 +281,7 @@ class LiveMetricsPlot:
 
 
 class _MobilityAnimationUpdater:
-    """FuncAnimation callback (frame -> updated artists) for
-    save_mobility_animation -- a class instead of a closure so per-frame
-    state (scatter/ellipses/ax) lives as attributes, not captured locals."""
+    """FuncAnimation callback that retains scatter, outline, and axes state."""
 
     def __init__(self, ax, scatter, ellipses, position_history, ref_xy_history, mobility_model):
         self.ax = ax
@@ -398,21 +304,11 @@ class _MobilityAnimationUpdater:
 
 def save_mobility_animation(cfg, out_dir, topology, position_history, ref_xy_history=None,
                             deviation_radius=None, member_group_idx=None):
-    """Save the same style of position animation as verify_mobility.py.
-    One frame per TILT CONTROL INTERVAL -- the actual per-interval UE
-    positions the simulation uses (one measurement per interval), not an
-    interpolated/synthetic elapsed-time sequence.
+    """Save one animation frame per measured tilt-control interval.
 
-    One circle per cluster (its exact deviation_radius, not a statistical
-    fit to its few member positions) is drawn and updated from
-    ref_xy_history if given (RPGM only). UEs are colored by their cluster's
-    (site, sector-within-site) combination -- a proper map coloring, so any
-    two geometrically adjacent cells (same site/different sector, or
-    different but neighboring sites) always get different colors -- computed
-    once from the initial cluster positions and held fixed for the whole
-    animation, rather than per-point group coloring (NUM_GROUPS=60 is far
-    more clusters than a colormap can distinguish) or recomputing every
-    frame (which would make colors flicker as clusters cross boundaries).
+    Keep UE colors fixed from the initial cluster site/sector assignment.
+    When reference-point history is supplied, update fixed-radius cluster
+    outlines alongside the UE positions.
     """
     logger.function("save_mobility_animation start")
     mobility_model = cfg["mobility"]["common"]["cluster_mobility_mode"]
@@ -421,11 +317,7 @@ def save_mobility_animation(cfg, out_dir, topology, position_history, ref_xy_his
 
     fig = topology.grid.show(show_sectors=True)
     ax = fig.gca()
-    # grid.show()'s own layout leaves no room for a title added afterward;
-    # FuncAnimation.save() bakes in a FIXED canvas (animations can't use
-    # bbox_inches="tight" the way a static savefig can, since every frame
-    # must share one frame size), so an unreserved title just gets clipped
-    # by the top of that fixed canvas -- reserve the room explicitly.
+    # Reserve title space because animation frames use a fixed canvas size.
     fig.subplots_adjust(top=0.90)
     xy0 = position_history[0, :, :2]
 

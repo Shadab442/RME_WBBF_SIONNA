@@ -1,0 +1,19 @@
+{
+  "moving_average_window": 25,
+  "x_max": null,
+  "y_axis": "coverage",
+  "legend": {"loc": "lower right", "fontsize": 9},
+  "figures": [
+    {
+      "title": "Network coverage vs time -- tx power=44 dBm, RSRP threshold=-75 dBm",
+      "out_name": "tx44_rsrp-75_coverage_vs_time",
+      "series": [
+        {"label": "Adaptive Legacy", "subdir": "main_rsrp-75_tx44", "column": "coverage_adaptive_legacy", "color": "tab:orange"},
+        {"label": "Random", "subdir": "main_random_rsrp-75_tx44", "column": "coverage_drl", "color": "tab:gray"},
+        {"label": "DRL (balanced/partial anchor)", "subdir": "main_rsrp-75_tx44", "column": "coverage_drl", "color": "tab:green"},
+        {"label": "DRL (100% anchor)", "subdir": "main_rsrp-75_tx44_gnss1_ignss1", "column": "coverage_drl", "color": "tab:blue"},
+        {"label": "DRL (radio-map region classifier)", "subdir": "main_rsrp-75_tx44_radio_map", "column": "coverage_drl", "color": "tab:purple"}
+      ]
+    }
+  ]
+}

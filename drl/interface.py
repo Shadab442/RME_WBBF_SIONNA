@@ -1,7 +1,4 @@
-"""Environment-side RL interface: state/reward construction and action
-interpretation -- the contract between the environment
-(helpers/simulation_engine.py) and any policy (drl/factory.py).
-"""
+"""Environment-policy interface for observation layouts, rewards, and tilt indices."""
 
 import logging
 
@@ -20,48 +17,27 @@ _DELTA_REWARD_TYPES = ("delta_covered",)
 
 _NUM_NEIGHBOR_SLOTS = 2
 
-# SINR percentiles computed by RegionalInfoProvider.compute() (own_sinr_p25/
-# p50/p75) -- hardcoded there (np.percentile(vals, 25/50/75), three separate
-# calls, not a loop over a list) since they're a fixed part of the reward/
-# state contract, not a tunable. Re-declared here as the single source of
-# truth for LABELING those columns (state_feature_names below) so a future
-# change to one side is at least forced to touch this constant too.
+# Feature labels must match the percentiles computed by RegionInfoProvider.
 _SINR_PERCENTILES = (25, 50, 75)
 
 
 def compute_region_state(own_tilt_norm, own_occupancy,
                          own_sinr_p25, own_sinr_p50, own_sinr_p75,
                          all_occupancy, all_sinr_p50, neighbor_ids):
-    """o_i[k] = [own_occupancy, own SINR p25/p50/p75 (each num_own_regions,
-    FIXED/identical layout for every sector), own tilt, the 2 REAL
-    cross-site front neighbors' own coarse occupancy, coarse median SINR,
-    tilt] -- FIXED width for every sector, using exactly
-    _NUM_NEIGHBOR_SLOTS=2 neighbor slots, not every other sector (see
-    helpers/regional_info_provider.py's own module docstring for the
-    2-neighbor justification). SINR p25/p50/p75 kept per explicit user
-    decision. own_coverage, all_coverage (replaced by all_sinr_p50 for the
-    neighbor role) and already_moved were all removed 2026-09-21 per
-    explicit user decision; neighbor tilt added the same day, reusing
-    own_tilt_norm (already [num_sectors]) rather than a new provider
-    output.
+    """Build region features followed by own tilt and two neighbor slots.
 
-    :param own_tilt_norm: [num_sectors] float in [0,1].
+    Columns contain own occupancy, SINR p25/p50/p75, own tilt, then neighbor
+    occupancy, median SINR, and tilt grouped by statistic. Counts are raw;
+    missing neighbors are zero-padded.
+
+    :param own_tilt_norm: [num_sectors] tilts normalized to [0, 1].
     :param own_occupancy, own_sinr_p25, own_sinr_p50, own_sinr_p75:
-        [num_sectors, num_own_regions] arrays, from RegionalInfoProvider.
-        compute() -- own_occupancy is a RAW UE count (not normalized).
-    :param all_occupancy, all_sinr_p50: [num_sectors] arrays, same source
-        -- every sector's own whole-grid coarse aggregate (all_occupancy a
-        RAW UE count, same convention as own_occupancy), identical
-        regardless of which sector is asking; each sector's own row here
-        is subset down to its own 2 real neighbors via neighbor_ids.
-    :param neighbor_ids: [num_sectors, max_neighbors] int, -1-padded --
-        CellularTopology.neighbor_ids. Only the first _NUM_NEIGHBOR_SLOTS
-        real (>=0) entries per sector are used; a sector with fewer real
-        neighbors (see the "N sectors with ZERO neighbors" warning --
-        CellularTopology's own outer-ring sectors) gets zero-padded
-        occupancy/SINR/tilt for the missing slot(s), not a crash or a
-        repeated neighbor.
-    :output: [num_sectors, 4*num_own_regions + 1 + 3*_NUM_NEIGHBOR_SLOTS] array.
+        [num_sectors, num_own_regions] own-region statistics.
+    :param all_occupancy, all_sinr_p50: [num_sectors] coarse neighbor statistics
+        supplied by the provider (far-region aggregates for the standard partition).
+    :param neighbor_ids: [num_sectors, max_neighbors], padded with -1;
+        use the first two valid entries.
+    :output: [num_sectors, 4*num_own_regions + 1 + 3*_NUM_NEIGHBOR_SLOTS].
     """
     logger.function("compute_region_state start")
     num_sectors = len(own_tilt_norm)
@@ -92,40 +68,17 @@ def compute_region_state(own_tilt_norm, own_occupancy,
 
 
 def compute_cell_state(own_tilt_norm, own_occupancy, own_sinr_p50, all_occupancy, all_sinr_p50, neighbor_ids):
-    """o_i[k] = [own per-CELL occupancy, own per-cell median SINR (each
-    num_valid_cells, FIXED/identical per-sector layout -- a sector's own
-    geometry never changes mid-run), own tilt, the 2 REAL cross-site front
-    neighbors' own coarse occupancy, coarse median SINR] -- FIXED width
-    for every sector, exactly _NUM_NEIGHBOR_SLOTS=2 neighbor slots (same
-    2-neighbor justification as compute_region_state).
+    """Build cell occupancy, cell median SINR, own tilt, and neighbor features.
 
-    2026-09-22 addition (state_type="cell_aligned"), alongside -- not
-    replacing -- compute_region_state's own region-pooled design. See
-    helpers/cell_aligned_info_provider.py's own module docstring for the
-    motivation: region-pooling conflates cells with OPPOSITE tilt-
-    sensitivity (a near-BS boundary cell that gains coverage under
-    downtilt and a far-from-BS boundary cell that loses it under the SAME
-    downtilt can land in the same region), which per-cell state avoids by
-    construction. Unlike compute_region_state, the neighbor block here is
-    only 2 stats (occupancy, median SINR) -- no neighbor tilt -- per
-    explicit spec.
+    Neighbor columns contain occupancy followed by median SINR for two slots;
+    missing neighbors are zero-padded. Counts are raw; empty-cell SINR is zero.
 
-    :param own_tilt_norm: [num_sectors] float in [0,1].
-    :param own_occupancy, own_sinr_p50: [num_sectors, num_valid_cells]
-        arrays, from CellAlignedInfoProvider.compute() -- own_occupancy is
-        a RAW UE count (not normalized), own_sinr_p50 is that cell's
-        median SINR this turn (0.0 if no UE visited it this turn).
-    :param all_occupancy, all_sinr_p50: [num_sectors] arrays, same source
-        -- every sector's own whole-grid coarse aggregate (same convention
-        as compute_region_state's own all_occupancy/all_sinr_p50);
-        identical regardless of which sector is asking, subset down to
-        each sector's own 2 real neighbors via neighbor_ids.
-    :param neighbor_ids: [num_sectors, max_neighbors] int, -1-padded --
-        CellularTopology.neighbor_ids. Only the first _NUM_NEIGHBOR_SLOTS
-        real (>=0) entries per sector are used; a sector with fewer real
-        neighbors gets zero-padded occupancy/sinr_p50 for the missing
-        slot(s), not a crash or a repeated neighbor.
-    :output: [num_sectors, 2*num_valid_cells + 1 + 2*_NUM_NEIGHBOR_SLOTS] array.
+    :param own_tilt_norm: [num_sectors] tilts normalized to [0, 1].
+    :param own_occupancy, own_sinr_p50: [num_sectors, num_valid_cells].
+    :param all_occupancy, all_sinr_p50: [num_sectors] coarse neighbor statistics.
+    :param neighbor_ids: [num_sectors, max_neighbors], padded with -1;
+        use the first two valid entries.
+    :output: [num_sectors, 2*num_valid_cells + 1 + 2*_NUM_NEIGHBOR_SLOTS].
     """
     logger.function("compute_cell_state start")
     num_sectors = len(own_tilt_norm)
@@ -153,36 +106,20 @@ def compute_cell_state(own_tilt_norm, own_occupancy, own_sinr_p50, all_occupancy
 
 def compute_polar_regional_neighbor_state(own_tilt_norm, own_occupancy, own_sinr_p25, own_sinr_p50, own_sinr_p75,
                                           neighbor_region_occupancy, neighbor_region_sinr_p50, neighbor_ids):
-    """o_i[k] = [own polar-grid occupancy, own SINR p25/p50/p75 (each
-    num_polar_bins), own tilt, the 2 REAL cross-site front neighbors' OWN
-    REGION-level (near/mid/far) breakdown: occupancy[3] + sinr_p50[3] +
-    tilt[1] = 7 features per neighbor slot] -- state_type=
-    "polar_region_neighbor" (2026-10-15, explicit request): own-sector
-    state is polar-binned (SimulationEngine.polar_info_provider), but each
-    neighbor's own state is exposed at REGION resolution (not collapsed to
-    one whole-sector scalar like compute_region_state's own neighbor
-    block) -- the neighbor depth matches a sector's OWN region-level
-    detail (occupancy+sinr_p50 only, no p25/p75 -- same convention
-    compute_cell_state's own neighbor block already uses, deliberately
-    less detail than a sector's own features).
+    """Combine own polar-bin features with two neighbors' regional features.
 
-    :param own_tilt_norm: [num_sectors] float in [0,1].
+    Own columns are occupancy, SINR p25/p50/p75, and tilt. Each neighbor slot
+    contains regional occupancy, regional median SINR, and tilt; missing slots
+    are zero-padded. Counts are raw.
+
+    :param own_tilt_norm: [num_sectors] tilts normalized to [0, 1].
     :param own_occupancy, own_sinr_p25, own_sinr_p50, own_sinr_p75:
-        [num_sectors, num_polar_bins] arrays, from SimulationEngine.
-        polar_info_provider.compute() -- own_occupancy is a RAW UE count.
+        [num_sectors, num_polar_bins].
     :param neighbor_region_occupancy, neighbor_region_sinr_p50:
-        [num_sectors, num_own_regions] arrays -- EVERY sector's OWN
-        near/mid/far breakdown, from the SAME RegionalInfoProvider every
-        state_type already builds for reward (SimulationEngine.
-        regional_info_provider's own own_occupancy/own_sinr_p50) --
-        re-purposed here to feed a DIFFERENT sector's NEIGHBOR features,
-        subset per sector down to its own 2 real neighbors via
-        neighbor_ids, same mechanism compute_region_state's own
-        all_occupancy/all_sinr_p50 neighbor lookup uses.
-    :param neighbor_ids: [num_sectors, max_neighbors] int, -1-padded --
-        CellularTopology.neighbor_ids, same convention as every other
-        state builder in this file.
-    :output: [num_sectors, 4*num_polar_bins + 1 + 7*_NUM_NEIGHBOR_SLOTS] array.
+        [num_sectors, num_own_regions] statistics for neighbor lookup.
+    :param neighbor_ids: [num_sectors, max_neighbors], padded with -1.
+    :output: [num_sectors, 4*num_polar_bins + 1
+        + (2*num_own_regions + 1)*_NUM_NEIGHBOR_SLOTS].
     """
     logger.function("compute_polar_regional_neighbor_state start")
     num_sectors = len(own_tilt_norm)
@@ -217,11 +154,7 @@ def compute_polar_regional_neighbor_state(own_tilt_norm, own_occupancy, own_sinr
 
 
 def polar_regional_neighbor_state_feature_names(num_polar_bins, polar_bin_names, num_own_regions, region_names):
-    """Index -> semantic feature name, in EXACTLY the column order
-    compute_polar_regional_neighbor_state builds -- same role as
-    state_feature_names/cell_state_feature_names, for state_type=
-    "polar_region_neighbor".
-    """
+    """Return feature names in compute_polar_regional_neighbor_state column order."""
     if len(polar_bin_names) != num_polar_bins:
         raise ValueError(f"polar_bin_names length {len(polar_bin_names)} != num_polar_bins {num_polar_bins}")
     if len(region_names) != num_own_regions:
@@ -238,15 +171,7 @@ def polar_regional_neighbor_state_feature_names(num_polar_bins, polar_bin_names,
 
 
 def cell_state_feature_names(num_valid_cells):
-    """Index -> semantic feature name, in EXACTLY the column order
-    compute_cell_state builds (own occupancy/sinr_p50 per cell, own tilt,
-    then per neighbor slot: occupancy/sinr_p50) -- same role as
-    state_feature_names, for the cell_aligned state_type.
-
-    :param num_valid_cells: e.g. CellAlignedInfoProvider.num_valid_cells.
-    :output: list[str], length == num_features_for("cell_aligned",
-        num_valid_cells=num_valid_cells).
-    """
+    """Return feature names in compute_cell_state column order."""
     names = [f"own_occupancy_cell{c}" for c in range(num_valid_cells)]
     names += [f"own_sinr_p50_cell{c}" for c in range(num_valid_cells)]
     names.append("own_tilt_norm")
@@ -256,18 +181,9 @@ def cell_state_feature_names(num_valid_cells):
 
 
 def state_feature_names(num_own_regions, region_names):
-    """Index -> semantic feature name, in EXACTLY the column order
-    compute_region_state builds (own occ/p25/p50/p75 per region, own
-    tilt, then per neighbor slot: occupancy/sinr_p50/tilt) -- the single
-    source of truth for diagnostics labeling (helpers/drl_diagnostics.py),
-    so it can never drift from the real state layout.
+    """Return feature names in compute_region_state column order.
 
-    :param num_own_regions: region count, e.g. RegionalInfoProvider.
-        num_own_regions.
-    :param region_names: [num_own_regions] names, e.g.
-        RegionalInfoProvider.region_names ("near", "mid", "far").
-    :output: list[str], length == num_features_for("region_aligned",
-        num_own_regions).
+    region_names must contain num_own_regions entries.
     """
     if len(region_names) != num_own_regions:
         raise ValueError(
@@ -283,25 +199,12 @@ def state_feature_names(num_own_regions, region_names):
 
 def num_features_for(state_type, num_own_regions=None, num_sectors=None, num_valid_cells=None,
                      num_polar_bins=None):
-    """Feature count for a given state_type, so callers (e.g. sizing a
-    policy's input layer) don't have to duplicate compute_region_state's/
-    compute_cell_state's/compute_polar_regional_neighbor_state's own
-    construction.
+    """Return the fixed per-sector width for the selected state representation.
 
-    :param num_sectors: UNUSED now (2026-09-20) -- state width is fixed at
-        exactly _NUM_NEIGHBOR_SLOTS=2 neighbor slots regardless of network
-        size, kept as a param for interface stability.
-    :param num_valid_cells: required for state_type="cell_aligned" only --
-        e.g. CellAlignedInfoProvider.num_valid_cells.
-    :param num_polar_bins: required for state_type in ("polar_whole_neighbor",
-        "polar_region_neighbor") -- e.g. SimulationEngine.num_polar_bins
-        (2026-10-15 addition). "polar_whole_neighbor" reuses
-        compute_region_state's own formula with num_polar_bins standing in
-        for num_own_regions (its own "own" block is shape-generic, see
-        compute_region_state's own docstring); "polar_region_neighbor" is
-        its own formula (own polar block + REGION-depth neighbor block,
-        see compute_polar_regional_neighbor_state's own docstring).
-    :output: single int -- every sector shares the same fixed width.
+    :param num_sectors: unused; retained for interface compatibility.
+    :param num_own_regions: required for region_aligned and polar_region_neighbor.
+    :param num_valid_cells: required for cell_aligned.
+    :param num_polar_bins: required for both polar state types.
     """
     logger.function("num_features_for start: state_type=%s", state_type)
     if state_type == "polar_whole_neighbor":
@@ -326,44 +229,18 @@ def num_features_for(state_type, num_own_regions=None, num_sectors=None, num_val
 
 
 def compute_reward(reward_type, covered_count_per_sector):
-    """r_s[k+1], one of two mutually exclusive scoring conventions --
-    "global": covered-UE count / num_ut across the WHOLE network -- a
-    coverage RATIO (changed from a raw count 2026-09-20: num_ut is fixed
-    for the whole run, so this is just a constant rescale of the same
-    signal -- doesn't change what policy gets learned, only the numeric
-    scale, done for the network's own gradient/loss-scale hygiene and
-    log readability); the SAME scalar value for every sector (the
-    objective is overall network coverage, not any one sector's own local
-    slice of it -- changed from the earlier per-sector "sector_neighbors"
-    reward 2026-09-20, see RegionalInfoProvider's own module docstring for
-    why). No overshoot term (its physical effect already shows up as
-    degraded coverage for boundary cells, via interference, rather than
-    needing a separate penalty).
-    "delta_covered" (2026-09-21 addition): the RAW (unnormalized) CHANGE in
-    network-wide covered-UE count between this turn's pre- and post-
-    decision measurements (SimulationEngine.drl_process_turn's own two-
-    measurement bracket) -- under async_schedule="async" (one sector
-    closes per turn, every other sector held fixed at that instant), this
-    genuinely isolates the marginal effect of THAT sector's own action,
-    a true per-agent credit signal (as opposed to "global"'s single
-    network-wide scalar shared by every sector regardless of whose turn
-    it is). Under "sync" (every sector closes at once) it collapses back
-    to one shared scalar for the whole round, same limitation as "global"
-    has there -- this reward type's own value proposition is async-
-    specific.
+    """Validate the reward type and return precomputed per-sector rewards.
 
-    :param reward_type: "global" or "delta_covered" -- both are computed
-        entirely upstream (RegionalInfoProvider.compute() for "global",
-        SimulationEngine.drl_process_turn's own pre/post subtraction for
-        "delta_covered"); this function is a named pass-through/validator
-        for either, not a computation of its own.
-    :param covered_count_per_sector: [num_sectors] -- NaN for a sector with
-        no data (in scope) this window.
-    :output: [num_sectors] numpy array.
+    "global" is the network coverage ratio. "delta_covered" is the raw change
+    in covered-UE count across a decision. Both are computed upstream; under
+    synchronous scheduling the delta reflects all sectors' joint actions.
+
+    :param covered_count_per_sector: [num_sectors] rewards; NaN for missing data.
+    :output: [num_sectors] NumPy array.
     """
     logger.function("compute_reward start: reward_type=%s", reward_type)
     if reward_type in _GLOBAL_REWARD_TYPES or reward_type in _DELTA_REWARD_TYPES:
-        if logger.isEnabledFor(logging.DEBUG):  # nanmean costs something, guard it
+        if logger.isEnabledFor(logging.DEBUG):  # Avoid computing diagnostic statistics unless debug logging is enabled.
             logger.debug("compute_reward: mean reward=%.4f", np.nanmean(covered_count_per_sector))
         logger.function("compute_reward end: reward_type=%s", reward_type)
         return covered_count_per_sector
@@ -372,11 +249,10 @@ def compute_reward(reward_type, covered_count_per_sector):
 
 
 def tilt_idx_to_deg(tilt_idx, downtilt_sweep_deg):
-    """Action interpretation: a policy's chosen discrete index -> the
-    actual per-sector tilt [deg] to apply.
+    """Map per-sector action indices to tilt angles [deg].
 
-    :param tilt_idx: [num_sectors] int array.
-    :param downtilt_sweep_deg: candidate tilts [deg] the index selects from.
-    :output: [num_sectors] float array.
+    :param tilt_idx: [num_sectors] integer indices.
+    :param downtilt_sweep_deg: candidate tilt values [deg].
+    :output: [num_sectors] tilt angles.
     """
     return np.asarray(downtilt_sweep_deg)[tilt_idx]

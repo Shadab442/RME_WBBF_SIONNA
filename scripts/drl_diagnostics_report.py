@@ -1,6 +1,6 @@
 """Offline DRL diagnostics report: reads a run's own
 <run_dir>/diagnostics/experience_log.{parquet,csv} + state_feature_map.json
-(written by helpers/drl_diagnostics.py during training, gated by
+(written by drl/diagnostics.py during training, gated by
 algorithms.drl.diagnostics.enabled in config.yaml -- see main.py) and
 produces the diagnostics/{state,reward,decisions,q_values,learning,events}/
 output tree. Entirely decoupled from the live training loop -- this

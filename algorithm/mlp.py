@@ -4,12 +4,9 @@ from torch import nn
 
 
 class Mlp(nn.Module):
-    """Plain MLP Q-network: state (a small fixed-length feature vector, not
-    a candidate sequence) -> one Q-value per discrete tilt index.
+    """Feedforward network with Linear/ReLU hidden layers and a linear output.
 
-    input_size -> hidden_sizes[0] -> ... -> hidden_sizes[-1] -> output_size.
-    Each hidden layer is Linear+ReLU; the final layer is a plain Linear (no
-    activation -- these are Q-value heads).
+    Maps [batch, input_size] to [batch, output_size].
     """
 
     def __init__(self, input_size, output_size, hidden_sizes):

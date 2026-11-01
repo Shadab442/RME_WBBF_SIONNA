@@ -1,9 +1,5 @@
-"""Per-UE downlink KPIs (SINR, RSRP, coverage, overshoot) across candidate
-sectors -- a pure function of (channel state, tilt) to power/KPIs, reused
-by every one of a tilt-control interval's algorithms.
-
-Large-scale only: pathloss + shadow fading, no fast/frequency-selective
-fading.
+"""Compute downlink SINR, RSRP, coverage, and overshoot from large-scale
+channel state and sector tilts. Fast fading is excluded.
 """
 
 from typing import List
@@ -11,8 +7,8 @@ from typing import List
 import numpy as np
 import torch
 
+from .channel_state import LargeScaleState
 from .electrical_downtilt import ElectricalDowntilt
-from .large_scale_channel import LargeScaleState
 from helpers.utils import get_logger
 
 logger = get_logger(__name__)
@@ -47,7 +43,7 @@ class KpiManager:
         self.sector_adjacency = sector_adjacency
 
     def _rx_power_now(self, state: LargeScaleState) -> np.ndarray:
-        """One tilt snapshot at every sector's CURRENT tilt, [batch, sector, ue], numpy."""
+        """Return received power [batch, sector, ue] at current sector tilts."""
         logger.function("_rx_power_now start")
         num_sectors = len(self.sector_etilts)
         batch, num_ue = state.total_pathloss_db.shape[0], state.total_pathloss_db.shape[2]
@@ -72,11 +68,7 @@ class KpiManager:
         return result
 
     def resolve_power_at_tilt(self, state: LargeScaleState, tilt_deg_per_sector) -> np.ndarray:
-        """Sets every sector to tilt_deg_per_sector and resolves power --
-        [batch, sector, ue], numpy. The one place sector_etilts gets
-        mutated for a single-tilt resolve, so callers never touch
-        sector_etilts directly.
-        """
+        """Set sector tilts and return received power [batch, sector, ue]."""
         logger.function("resolve_power_at_tilt start")
         tilt_list = tilt_deg_per_sector.tolist() if hasattr(tilt_deg_per_sector, "tolist") else list(tilt_deg_per_sector)
         for etilt, tilt in zip(self.sector_etilts, tilt_list):
@@ -89,7 +81,7 @@ class KpiManager:
         """Received power [W], numpy. [batch, sector, ue] at current tilts,
         or [tilt, batch, sector, ue] if tilt_values given.
 
-        :param state: A large-scale state (see helpers.large_scale_channel)
+        :param state: A large-scale state (see helpers.channel_state)
         :param tilt_values: candidate downtilts [deg], optional
         """
         logger.function("compute_tilt_sector_ue_rx_power start: tilt_values=%s", tilt_values)
@@ -110,15 +102,11 @@ class KpiManager:
         return result
 
     def _compute_serving_sinr(self, power_w: np.ndarray, sector_axis: int = 1) -> dict:
-        """Signal/interference/SINR (every candidate server's, not just the
-        best) and per-sector power in dB -- the shared core compute_ue_kpis
-        builds on.
+        """Compute candidate-sector SINR, power in dB, and maximum-RSRP attachment.
 
-        :param power_w: received power [W], sector along sector_axis
-        :output: dict with sinr_db, power_db (both power_w's shape),
-            serving_idx (sector_axis removed) -- the argmax-RSRP sector
-            (max received power, i.e. 3GPP-style attachment -- NOT
-            argmax-SINR; interference can make those disagree)
+        :param power_w: received power [W], with sectors along sector_axis.
+        :output: dict with sinr_db and power_db matching power_w.shape, and
+            serving_idx with the sector axis removed.
         """
         logger.function("_compute_serving_sinr start")
         total_w = power_w.sum(axis=sector_axis, keepdims=True)
@@ -134,29 +122,16 @@ class KpiManager:
 
     def resolve_serving_idx_with_hysteresis(self, power_db: np.ndarray, previous_serving_idx: np.ndarray,
                                             hysteresis_db: float, sector_axis: int = 1) -> np.ndarray:
-        """A3-style handover (3GPP TR 36.331-inspired, simplified: just the
-        RSRP-offset condition, no time-to-trigger/cell-individual-offset) --
-        a UE stays attached to previous_serving_idx unless some OTHER
-        sector's RSRP exceeds the CURRENT serving sector's RSRP by more
-        than hysteresis_db, in which case it switches to the best such
-        candidate. previous_serving_idx == -1 means "no prior attachment
-        yet" -- falls back to plain max-RSRP for that UE, matching
-        _compute_serving_sinr's own default (3GPP-style initial cell
-        selection).
+        """Apply an RSRP-offset handover rule without time-to-trigger.
 
-        Pure/stateless: does NOT store previous_serving_idx anywhere --
-        the caller (SimulationEngine, one persistent array per algorithm --
-        see its own module docstring) owns that state and must pass the
-        SAME array back in next time, updated with this call's own output.
+        Keep the previous server unless another sector exceeds its RSRP by more
+        than hysteresis_db. A previous index of -1 uses maximum-RSRP attachment.
+        The caller owns and updates the attachment history.
 
-        :param power_db: [batch, sector, ue] (or matching sector_axis) --
-            10*log10(power_w), same convention as _compute_serving_sinr's
-            own "power_db" output.
-        :param previous_serving_idx: [batch, ue] int, -1 for "no prior
-            attachment" (e.g. this UE's very first ever measurement).
-        :param hysteresis_db: RSRP offset [dB] a candidate must exceed the
-            CURRENT serving sector by before a handover triggers.
-        :output: [batch, ue] int -- the new serving_idx.
+        :param power_db: [batch, sector, ue], or equivalent with sector_axis.
+        :param previous_serving_idx: [batch, ue] indices, -1 for unassigned UEs.
+        :param hysteresis_db: handover RSRP margin [dB].
+        :output: [batch, ue] serving-sector indices.
         """
         best_idx = power_db.argmax(axis=sector_axis)
         best_power = np.take_along_axis(power_db, np.expand_dims(best_idx, sector_axis),
@@ -174,45 +149,23 @@ class KpiManager:
                         distance_threshold_m: float = None, overlap_margin_db: float = None,
                         return_counts: bool = False, return_per_neighbor: bool = False,
                         previous_serving_idx: np.ndarray = None, hysteresis_db: float = None) -> dict:
-        """Per-UE SINR/RSRP/serving-sector, plus coverage/overshoot, from a
-        resolved power array.
+        """Compute serving-sector KPIs, coverage, and optional overshoot statistics.
 
-        :param power_w: [batch, sector, ue], or [tilt, batch, sector, ue]
-            with tilt_idx_per_sector given
-        :param tilt_idx_per_sector: [num_sectors] int array/list, optional
-        :param threshold_db: also returns coverage if given
-        :param rsrp_threshold_dbm: additional gate -- a UE's own serving-
-            sector RSRP (best_power_db+30) must ALSO clear this for it to
-            count as covered, alongside threshold_db's SINR gate. None
-            (default): RSRP-independent, SINR-only coverage (old behavior).
-            Ignored if threshold_db is None (coverage isn't computed then).
-        :param ut_loc: [batch, ue, 3] UE positions -- required (with
-            threshold_db) for per_sector_coverage, and (with
-            distance_threshold_m + overlap_margin_db) for overshoot
-        :param edge_percentile: if given (needs ut_loc + threshold_db),
-            per_sector_coverage is restricted to each sector's own cell-edge
-            population (percentile of that sector's served UEs by distance)
-            -- Adaptive Legacy's r_bc ingredient. Omit for DRL's
-            whole-population per-sector coverage.
-        :param distance_threshold_m, overlap_margin_db: if BOTH given (needs
-            ut_loc), also returns "overshoot" -- per-sector overshoot
-            fraction (n_os), shared by Adaptive Legacy and DRL.
-        :param return_counts: if True, also returns the raw numerator/
-            denominator COUNTS behind per_sector_coverage/overshoot
-            (per_sector_served_count, per_sector_covered_count,
-            neighbor_served_count, overshoot_hit_count)
-        :param previous_serving_idx, hysteresis_db: if BOTH given, serving_idx
-            is resolved via resolve_serving_idx_with_hysteresis instead of
-            plain max-RSRP -- see that method's own docstring. Omitting
-            either (the default) keeps this call's own original stateless
-            argmax-RSRP behavior, unaffected -- every existing caller that
-            doesn't pass these is untouched.
-        :output: dict -- sinr_db, rsrp_dbm, serving_idx [batch,ue] always;
-            coverage [scalar] if threshold_db given; per_sector_coverage
-            [sector] if ut_loc+threshold_db given (edge-restricted if
-            edge_percentile also given); overshoot [sector] if ut_loc+
-            distance_threshold_m+overlap_margin_db given; raw counts too if
-            return_counts.
+        :param power_w: [batch, sector, ue], or [tilt, batch, sector, ue] when
+            tilt_idx_per_sector selects one tilt per sector.
+        :param tilt_idx_per_sector: optional [num_sectors] tilt indices.
+        :param threshold_db: SINR coverage threshold; None skips coverage.
+        :param rsrp_threshold_dbm: optional additional serving-RSRP coverage gate;
+            used only when threshold_db is set.
+        :param ut_loc: [batch, ue, 3]; required for sector coverage and overshoot.
+        :param edge_percentile: optional distance percentile restricting sector
+            coverage to its served edge UEs.
+        :param distance_threshold_m, overlap_margin_db: both required for overshoot.
+        :param return_counts: include coverage and overshoot numerators/denominators.
+        :param previous_serving_idx, hysteresis_db: together enable RSRP-hysteresis
+            attachment; otherwise use maximum RSRP.
+        :output: dict with sinr_db, rsrp_dbm, serving_idx [batch, ue], plus requested
+            network coverage, per-sector coverage/overshoot, and counts.
         """
         logger.function("compute_ue_kpis start: power_w shape=%s", power_w.shape)
 
@@ -249,9 +202,7 @@ class KpiManager:
             "serving_idx": serving_idx,
         }
 
-        # --------------------------------------------------------------
         # Overall network coverage
-        # --------------------------------------------------------------
         if threshold_db is not None:
             is_covered = sinr_db > threshold_db
             if rsrp_threshold_dbm is not None:
@@ -273,9 +224,7 @@ class KpiManager:
         # [batch, sector, ue] -- every sector's own power, not just serving
         power_db_full = core["power_db"]
 
-        # --------------------------------------------------------------
         # Initialization
-        # --------------------------------------------------------------
         if threshold_db is not None:
             per_sector_coverage = np.full(num_sectors, np.nan)
             served_count = np.zeros(num_sectors)
@@ -302,14 +251,10 @@ class KpiManager:
         logger.debug("compute_ue_kpis: num_sectors=%d compute_overshoot=%s return_per_neighbor=%s",
                     num_sectors, compute_overshoot, return_per_neighbor)
 
-        # --------------------------------------------------------------
         # One main loop over sectors
-        # --------------------------------------------------------------
         for i in range(num_sectors):
 
-            # ==========================================================
             # Per-sector coverage
-            # ==========================================================
             if threshold_db is not None:
 
                 # List of served UEs by the sector
@@ -340,9 +285,7 @@ class KpiManager:
                         served_count[i] = sinr_i.size
                         covered_count[i] = np.sum(is_covered_i)
 
-            # ==========================================================
             # Overshoot
-            # ==========================================================
             if compute_overshoot:
 
                 # Compare power gap between serving sector and sector i
@@ -373,9 +316,7 @@ class KpiManager:
                     serving_idx, neighbor_ids
                 )
 
-                # ======================================================
                 # Overall sector overshoot
-                # ======================================================
                 if served_by_neighbor.any():
 
                     # If both conditions are met, overshoot happens
@@ -386,12 +327,9 @@ class KpiManager:
                     neighbor_served_count[i] = hits.size
                     overshoot_hit_count[i] = np.sum(hits)
 
-                # ======================================================
                 # Per-neighbor overshoot
-                # ======================================================
                 if return_per_neighbor:
 
-                    # for each neighbor
                     for k in range(self.max_neighbors):
 
                         # Find neighboring sector k of sector i
@@ -415,9 +353,7 @@ class KpiManager:
 
         logger.debug("compute_ue_kpis: main loop over %d sectors done", num_sectors)
 
-        # --------------------------------------------------------------
         # Save per-sector coverage results
-        # --------------------------------------------------------------
         if threshold_db is not None:
             result["per_sector_coverage"] = per_sector_coverage
 
@@ -427,9 +363,7 @@ class KpiManager:
             logger.debug("compute_ue_kpis: per_sector_coverage mean=%.4f",
                         float(np.nanmean(per_sector_coverage)))
 
-        # --------------------------------------------------------------
         # Save overshoot results
-        # --------------------------------------------------------------
         if compute_overshoot:
             result["overshoot"] = overshoot
 

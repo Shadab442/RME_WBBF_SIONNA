@@ -1,4 +1,4 @@
-# Hex-grid BS site/sector layout (a thing wrapper around sionna.sys.topology.HexGrid),
+# Hex-grid BS site and sector geometry built on Sionna HexGrid.
 import math
 
 import numpy as np
@@ -43,34 +43,18 @@ class CellularTopology:
         num_sites: int = None,
         azimuth_offset_deg: float = 0.0,
     ):
+        """Configure a three-sector hex-grid topology.
+
+        :param scenario_params: isd, bs_height, and min_bs_ut_dist.
+        :param num_rings: HexGrid ring count; at least one (seven sites).
+        :param num_sectors_per_site: supported value is three.
+        :param batch_size: batch dimension for BS positions and orientations.
+        :param azimuth_offset_deg: uniform offset to sector boresight yaws [deg];
+            geometry and adjacency use the offset orientations.
+        :param num_sites: optional number of sites to retain from the generated grid;
+            truncated deployments use real BS positions without wraparound.
         """
-        :param scenario_params: "isd", "bs_height", "min_bs_ut_dist"
-        :param num_rings: HexGrid rings (1 ring = 7 sites) -- Sionna's
-            HexGrid requires num_rings >= 1 (7 sites minimum), so a smaller
-            deployment isn't reachable through num_rings alone.
-        :param num_sectors_per_site: sectors co-located at each site.
-        :param batch_size: batch dimension for bs_loc/bs_orientations.
-        :param azimuth_offset_deg: added to EVERY sector's own standard
-            boresight yaw (60/180/300 deg) uniformly, e.g. for testing how
-            shifting the horizontal beam pointing direction away from each
-            sector's own wedge center reshapes coverage. 0.0 (default) is
-            the standard tri-sector convention -- every sector still ends
-            up 120 deg apart from the others (the offset is added to all
-            three identically, so sector spacing/symmetry is preserved,
-            just rotated). Purely a diagnostic/experimentation knob for
-            now -- sector_adjacency, hotspot_region_membership, and every
-            other geometry-derived quantity below are computed from the
-            OFFSET yaw, so they stay self-consistent, but nothing yet
-            depends on this being 0.
-        :param num_sites: if given, builds the normal num_rings-sized grid
-            then keeps only the first num_sites sites (e.g. num_sites=1 for
-            a standalone single-site/3-sector diagnostic) -- sector_adjacency
-            is recomputed on the truncated set using the SAME general-purpose
-            geometry code, so a truncated topology correctly reports zero
-            cross-site neighbors (there's nothing left to be adjacent to)
-            rather than needing separate logic.
-        """
-        # Assertion check for 3 sector site
+        # Require three sectors per site.
         assert num_sectors_per_site == 3, (
             "sector_yaws below hardcodes the standard 3-sector, 120-degree "
             "boresight convention (60/180/300 deg); a different "
@@ -99,21 +83,13 @@ class CellularTopology:
         bs_loc = bs_loc.unsqueeze(0).expand(batch_size, -1, -1).clone()
         dtype = bs_loc.dtype
 
-        # Standard 3-sector boresight yaws (60, 180, 300 deg), uniformly
-        # rotated by azimuth_offset_deg if given (see this class's own
-        # docstring -- sector spacing/symmetry is preserved, just rotated).
+        # Apply a uniform offset to the standard 60, 180, and 300 degree boresights.
         sector_yaws = torch.tensor([PI / 3.0, PI, 5.0 * PI / 3.0], dtype=dtype, device=bs_loc.device)
         sector_yaws = sector_yaws + math.radians(azimuth_offset_deg)
         bs_yaw = sector_yaws.repeat(num_cells)  # [num_bs]
         bs_yaw = bs_yaw.unsqueeze(0).expand(batch_size, -1).unsqueeze(-1)  # [batch, num_bs, 1]
 
-        # Mechanical pitch: horizontal (0 deg, boresight parallel to ground)
-        # -- NOT aimed at a computed "sector center" distance (2026-10-08,
-        # replacing the old atan2-toward-sector_center formula, which gave
-        # e.g. UMa a 9.36 deg baked-in mechanical downtilt before any
-        # electrical tilt was even applied; real BS antennas aren't
-        # mechanically aimed at a calculated sector-center point like that).
-        # Every degree of downtilt now comes from ElectricalDowntilt alone.
+        # Zero mechanical pitch; all downtilt is applied electrically.
         num_bs = num_cells * num_sectors_per_site
         bs_pitch = torch.zeros(batch_size, num_bs, 1, dtype=dtype, device=bs_loc.device)
         bs_roll = torch.zeros(batch_size, num_bs, 1, dtype=dtype, device=bs_loc.device)
@@ -134,12 +110,7 @@ class CellularTopology:
             self.site_loc = self.site_loc[:num_sites]
             self.num_cells = num_sites
             self.num_bs = num_bs
-            # mirror_cell_loc is a read-only HexGrid property (computed from
-            # the full num_rings grid) -- can't truncate it in place. With
-            # only num_sites real sites left, wraparound mirroring has
-            # nothing to do (there's no other tile copy to prefer), so
-            # override with a no-op: every UE's virtual BS location is just
-            # the real one, broadcast to its shape.
+            # Disable wraparound for truncated deployments by broadcasting real BS positions.
             def mirror_bs_loc_truncated(ut_loc):
                 # Matches mirror_bs_loc's own [batch, num_bs, num_ut, 3] output shape.
                 batch_size, num_ut, _ = ut_loc.shape
@@ -164,39 +135,11 @@ class CellularTopology:
 
     @staticmethod
     def _compute_sector_adjacency(bs_xy: np.ndarray, boresight_rad: np.ndarray, isd: float) -> np.ndarray:
-        """[num_sectors, num_sectors] bool, symmetric, diagonal False --
-        sector j is a neighbor of sector i if sector i's own rhombus
-        territory shares an OUTER edge with sector j's (a cross-site
-        neighbor). A regular hexagon splits into 3 congruent rhombi when
-        cut from its center to alternating vertices, one per sector --
-        each rhombus has 4 edges: 2 RADIAL edges shared with its 2
-        same-site siblings, and 2 OUTER (hex-perimeter) edges, each shared
-        with exactly ONE specific sector at a neighboring site -- the
-        outward direction through each outer edge's midpoint is boresight
-        +-30 deg, at distance ISD. Which of that neighboring site's 3
-        sectors actually owns the shared edge is found by the SAME test
-        run in reverse (does that candidate sector's own outer-edge
-        direction point back at this site).
+        """Return symmetric cross-site sector adjacency with a False diagonal.
 
-        Same-site siblings are deliberately EXCLUDED (2026-09-20, were
-        previously always adjacent) -- measured: a sector's own tilt
-        change produces ~0.03dB mean |SINR delta| on its same-site
-        siblings vs ~0.32dB on its genuine cross-site front neighbors (the
-        ones this method finds), a ~10x gap. Same-site co-location means
-        near-zero path-loss differentiation and no antenna-reach effect
-        between siblings, so they were never really "coupled" in the
-        sense this adjacency is meant to capture (overshoot, per-neighbor
-        state, reward) -- they were only ever adjacent by a geometric
-        technicality (sharing a radial division line, not a real
-        propagation boundary).
-
-        This definition supersedes an earlier, coarser site-distance-only
-        version (any sector at a nearest-neighbor SITE counted as a
-        neighbor, regardless of orientation) -- that overcounted badly
-        (e.g. 20 neighbors for a sector whose own beam only ever faces 2
-        of its site's up-to-6 nearest sites) and is used consistently
-        everywhere adjacency matters (overshoot, per-neighbor state),
-        not just for sizing a state vector.
+        Neighbors share an outer rhombus edge. Candidate site directions are
+        boresight +/-30 degrees at distance ISD; the reverse test identifies the
+        neighboring sector. Same-site sectors are excluded.
         """
         logger.function("_compute_sector_adjacency start: num_sectors=%d", bs_xy.shape[0])
 
@@ -294,22 +237,12 @@ class CellularTopology:
         return result
 
     def build_sector_rhombus_grid(self, cell_size: float) -> tuple:
-        """Per-sector rhombus spatial sub-grid for the spatial-coverage DRL
-        state -- NOT self.grid (the coarser per-site hex layout used for
-        rendering). A regular hexagon splits into 3 congruent rhombi when
-        cut from center to alternating vertices, one per sector; grid
-        cells are laid out in the rhombus's own oblique basis (mirror
-        images of each other about boresight, so plain row-major
-        (alpha, beta) indexing is automatically boresight-mirror-
-        symmetric). See memory project_drl_state_taxonomy_v2 for the full
-        design rationale. Caches the basis vectors internally for
-        assign_to_sector_rhombus_grid.
+        """Build per-sector rhombus grids and cache their oblique basis vectors.
 
-        :param cell_size: target grid cell size [m] -- divisions per side
-            is ceil(hex circumradius / cell_size).
-        :output: (grid_points [num_bs, n*n, 2], n) -- grid_points are
-            world-coordinate cell centers, row-major over (alpha, beta);
-            n is divisions per side (n*n points per sector).
+        Cells use row-major (alpha, beta) ordering, symmetric about boresight.
+
+        :param cell_size: target side length [m]; n = ceil(hex radius / cell_size).
+        :output: (grid_points [num_bs, n*n, 2], n), with world-coordinate cell centers.
         """
         logger.function("build_sector_rhombus_grid start: cell_size=%.2f", cell_size)
         bs_xy = self.bs_loc[0, :, :2].detach().cpu().numpy()
@@ -342,15 +275,13 @@ class CellularTopology:
         return grid_points, n
 
     def assign_to_sector_rhombus_grid(self, ut_xy: np.ndarray) -> tuple:
-        """For each UE position, find which sector's rhombus it
-        geographically falls in (if any) and which grid cell within that
-        sector -- keyed by GEOGRAPHY, not serving-sector assignment.
-        Requires build_sector_rhombus_grid to have been called first.
+        """Assign positions to geographic sector rhombi and fine-grid cells.
 
-        :param ut_xy: [num_ut, 2].
-        :output: (sector_idx, cell_idx) each [num_ut] int, -1 where a UE
-            falls outside every sector's rhombus (e.g. near the deployment
-            boundary, where no site's rhombus covers that point).
+        Requires build_sector_rhombus_grid() first; assignment is independent of
+        radio attachment.
+
+        :param ut_xy: [num_ut, 2] positions [m].
+        :output: (sector_idx, cell_idx), each [num_ut]; -1 outside all rhombi.
         """
         logger.function("assign_to_sector_rhombus_grid start: ut_xy shape=%s", ut_xy.shape)
         bs_xy, e1, e2, n = self._sector_grid_bs_xy, self._sector_grid_e1, self._sector_grid_e2, self._sector_grid_n
@@ -397,11 +328,7 @@ class CellularTopology:
                self._sector_grid_e1[sector_idx], self._sector_grid_e2[sector_idx])
 
     def sector_alpha_beta(self, sector_idx: int, xy: np.ndarray) -> tuple:
-        """Raw (alpha, beta) oblique coords of xy [N,2] in sector_idx's own
-        rhombus basis -- NOT clipped to [0,1); the same Cramer's-rule
-        projection assign_to_sector_rhombus_grid uses inline, factored out
-        so both share one implementation.
-        """
+        """Project xy [N, 2] into the sector rhombus basis without clipping coordinates."""
         bs_xy, e1, e2 = self.sector_basis(sector_idx)
         d = xy - bs_xy
         cross = e1[0] * e2[1] - e1[1] * e2[0]
@@ -410,14 +337,10 @@ class CellularTopology:
         return alpha, beta
 
     def set_hotspot_region_lut(self, near_mask: np.ndarray, mid_mask: np.ndarray) -> None:
-        """Installs the calibrated near/mid (i, j) lookup table that
-        hotspot_region_membership reads from -- see that method's own
-        docstring. Must be called once, before any hotspot_region_membership
-        call (SimulationEngine._calibrate_hotspot_region_lut does this in
-        __init__, before mobility/UE placement, which is the first real
-        consumer). :param near_mask, mid_mask: [n, n] bool, n =
-        self._sector_grid_n (set by build_sector_rhombus_grid, must be
-        called first) -- mutually exclusive, both False = far.
+        """Install calibrated near/mid masks before querying region membership.
+
+        :param near_mask, mid_mask: mutually exclusive [n, n] bool arrays, where n
+            comes from build_sector_rhombus_grid(); cells in neither mask are far.
         """
         n = self._sector_grid_n
         assert near_mask.shape == (n, n) and mid_mask.shape == (n, n), \
@@ -427,57 +350,14 @@ class CellularTopology:
         self._hotspot_region_lut_mid = mid_mask
 
     def hotspot_region_membership(self, sector_idx: int, xy: np.ndarray) -> dict:
-        """Near/Mid/Far hotspot region membership for points xy [N,2] --
-        from sector_idx's OWN rhombus geometry only, no neighbor-sector
-        extension.
+        """Classify xy [N, 2] using the sector rhombus and calibrated region lookup.
 
-        near/mid/far come from a calibrated (i, j) lookup table (see
-        set_hotspot_region_lut), built from each cell's RADIAL DISTANCE to
-        its own site (2026-09-29, see SimulationEngine's own
-        _HOTSPOT_NEAR_DIST_M/_HOTSPOT_FAR_DIST_M -- 900/2300 m). Two
-        earlier rules were tried and rejected:
-          - a closed-form "closeness to the boresight diagonal" rule
-            (2026-09-20): even after excluding the min_bs_ut_dist zone,
-            its near/mid bands formed a long diagonal WEDGE stretching all
-            the way to the sector's outer edge, nothing like the real
-            high-SINR footprint (confirmed against real simulated SINR and
-            visually against spatial_heatmaps_by_tilt_binned.png).
-          - a real-SINR-VALUE rule (2026-09-22): classified each cell by
-            its simulated SINR at a frozen 0-deg/all-sectors/forced-LOS/
-            no-shadow reference condition, 5/0 dB cuts. Worked, but
-            entangled RADIAL distance with AZIMUTHAL interference geometry
-            (a cell's SINR depends on proximity to a shared sector
-            boundary too, not just distance from its own site) -- its
-            near/mid/far bands didn't line up with the two-population
-            tilt-coverage reversal found empirically by sweeping tilt
-            against PURE distance bins (scripts/radial_swap_plot.png,
-            2026-09-28/29): cells under ~900m genuinely prefer downtilt,
-            cells from ~900-2300m genuinely prefer uptilt, roles reversing
-            cleanly. Tilt is an elevation-only control with NO azimuthal
-            effect, so radial distance -- not SINR value, not diagonal
-            proximity -- is the axis that actually matches what tilt can
-            influence. A pure distance rule also needs no frozen reference
-            condition and no radio simulation pass at all to calibrate,
-            unlike the SINR-value rule it replaced.
+        Requires build_sector_rhombus_grid() and set_hotspot_region_lut(). Points
+        outside the rhombus or within min_bs_ut_dist are excluded. Each remaining
+        point belongs to exactly one of near, mid, or far.
 
-        Points within min_bs_ut_dist of the site are excluded from
-        `inside` (and therefore from near/mid/far) entirely, and never
-        enter the calibration ranking either: no real UE can ever be
-        placed there (helpers/ue_drop.py enforces this everywhere UEs are
-        dropped), so any point that close is either outside the reachable
-        network or an antenna near-field null -- confirmed to be one of
-        the WORST-SINR cells in its sector, not the best, at both 50m and
-        20m. This is the same exclusion helpers/ue_drop.py:290-296
-        already had to bolt on by hand at every "near" UE-placement call
-        site, and helpers/spatial_grid_estimator.py's own
-        estimable_cell_mask applies for the same underlying reason (no
-        measurement can ever exist there) -- centralized here instead of
-        re-derived per caller.
-
-        :output: dict(alpha, beta, eta, inside, near, mid, far) -- each
-            [N]. Every `inside` point gets exactly one of near/mid/far --
-            no excluded "hole" near the site beyond the min_bs_ut_dist
-            exclusion above.
+        :output: dict of [N] arrays: alpha, beta, eta, inside, near, mid, far,
+            and near_mid (the union of near and mid).
         """
         bs_xy, _, _ = self.sector_basis(sector_idx)
         alpha, beta = self.sector_alpha_beta(sector_idx, xy)
@@ -493,11 +373,7 @@ class CellularTopology:
         near = inside & self._hotspot_region_lut_near[i_idx, j_idx]
         mid = inside & ~near & self._hotspot_region_lut_mid[i_idx, j_idx]
         far = inside & ~near & ~mid
-        # near_mid: purely derived (near | mid), added for consumers that
-        # only need a coarser 2-way (near_mid vs far) split -- e.g.
-        # HotspotDemandMobility's own demand-state clustering -- without
-        # changing the near/mid/far split itself for every other consumer
-        # (RegionalInfoProvider, OccupancyEstimator, debug_pipeline_audit.py).
+        # Combined region for callers using a near_mid/far partition.
         near_mid = near | mid
         return dict(alpha=alpha, beta=beta, eta=eta, inside=inside, near=near, mid=mid, far=far,
                     near_mid=near_mid)

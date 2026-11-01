@@ -1,5 +1,4 @@
-"""Lazy policy factory -- only imports torch when a torch-backed policy is
-actually requested."""
+"""Construct policies lazily; import PyTorch only for DQN or PPO."""
 
 from helpers.utils import get_logger
 
@@ -8,25 +7,14 @@ logger = get_logger(__name__)
 
 def create_policy(name, num_sectors, num_features, num_actions, action_grid_deg=None,
                   dqn_kwargs=None, ppo_kwargs=None, algorithm_seed=0, device=None, expose_diagnostics=False):
-    """Construct the selected algorithm.
+    """Construct a random, DQN, or PPO policy.
 
-    :param name: "random" | "dqn" | "ppo".
-    :param action_grid_deg: [num_actions] candidate tilts [deg] -- required
-        for "ppo" (needs the actual degree values to clamp/quantize its
-        continuous action onto), ignored for "random"/"dqn" (they only need
-        the count, via num_actions).
-    :param dqn_kwargs: dict of Dqn hyperparameters (hidden_sizes,
-        learning_rate, gamma, batch_size, replay_capacity,
-        train_steps_per_interval, target_update_steps, epsilon_start,
-        epsilon_end, epsilon_decay_rate); ignored for "random"/"ppo".
-    :param ppo_kwargs: dict of Ppo hyperparameters (hidden_sizes,
-        learning_rate, gamma, gae_lambda, clip_epsilon, entropy_coef,
-        value_coef, rollout_length, epochs_per_update, minibatch_size,
-        init_log_std); ignored for "random"/"dqn".
-    :param device: "cuda:0" | "cpu" | ... -- defaults to CUDA if available,
-        resolved lazily (only "dqn"/"ppo" need torch at all).
-    :param expose_diagnostics: see Dqn's own constructor docstring;
-        ignored for "random" (RandomPolicy has no Q-values to expose).
+    :param name: "random", "dqn", or "ppo".
+    :param action_grid_deg: [num_actions] tilt values [deg]; required for PPO.
+    :param dqn_kwargs, ppo_kwargs: hyperparameters for the selected policy.
+    :param device: PyTorch device; defaults to CUDA when available.
+    :param expose_diagnostics: enable optional policy diagnostics; ignored by
+        RandomPolicy.
     """
     logger.function("create_policy start: name=%s num_sectors=%d num_features=%s num_actions=%d",
                     name, num_sectors, num_features, num_actions)

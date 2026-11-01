@@ -1,53 +1,12 @@
-"""gradient_based_wesn: Windowed Echo State Network (WESN) -- a fixed
-(untrained) random recurrent reservoir, rolled forward once per call over
-a length-T window of raw input, then read out by a GRADIENT-TRAINED
-(Adam+MSE) head over [final reservoir state, a few raw lagged inputs
-("recent", the WESN skip connection that bypasses the reservoir)].
-"Windowed" because every call starts the reservoir from a zero state and
-rolls it forward T steps -- nothing is carried between calls, unlike a
-stateful RNN. Used by the DRL policy's own Q-network (drl/dqn.py).
+"""Windowed Echo State Network with a frozen reservoir and trainable readout.
 
-H. Jaeger, "The 'echo state' approach to analysing and training
-recurrent neural networks", GMD Report 148, German National Research
-Center for Information Technology, 2001.
+Each call resets the reservoir, processes the input window, and combines its
+final state with recent normalized inputs. Input LayerNorm and readout layers
+are trainable. Weights use Xavier initialization; recurrent weights are
+masked, spectral-radius scaled, and transposed during the state update.
 
-- input_kernel and the pre-mask recurrent weights are both
-glorot_uniform (Xavier) initialized, matching TF's kernel_initializer/
-recurrent_initializer defaults -- NOT a flat Uniform(-1,1) (an earlier
-version of this port used the latter; for the recurrent matrix this
-washes out after spectral-radius rescaling since that rescales by a
-positive scalar regardless of the initial range, but for input_kernel
-there is no such rescaling, so the distribution genuinely matters).
-- the recurrent update uses recurrent_kernel TRANSPOSED
-(state @ recurrent_kernel.T), matching TF's
-tf.matmul(in_matrix, concat([kernel, transpose(recurrent_kernel)])) --
-an earlier version of this port omitted the transpose. Same spectral
-radius either way (eigenvalues of A and A^T are identical, so the
-echo-state property itself is unaffected), but a different realized
-matrix, hence different reservoir dynamics for a given random draw.
-- the readout only computes the reservoir's FINAL-timestep state and
-indexes raw lagged inputs directly (inputs[:, -1-k, :]) instead of
-building a full padded lagged-input sequence and slicing the last step
-at the end -- verified algebraically equivalent to TF's
-tf.pad(inputs[:, :-k, :], [[0,0],[k,0],[0,0]]) construction AT the
-last timestep specifically (both reduce to inputs[:, T-1-k, :] once
-T >= win_len, which this port also requires), so this is a lossless
-simplification, not an approximation -- no full-sequence readout
-computed and thrown away for timesteps that are never used.
-- There is one THING THAT CANNOT be made to match: bit-identical output
-for a "matching" seed. PyTorch and TensorFlow use unrelated RNG
-algorithms; there is no seed value that makes them draw the same
-random numbers. This port matches formulas and distributions exactly,
-not raw values.
-
-Beyond the TF original, this also adds (both are NEW, not present in the
-ported source -- see Wesn's own docstring for exact semantics):
-  - an input LayerNorm, applied once before the raw input reaches EITHER
-    the reservoir or the raw-lagged skip connection.
-  - three selectable readout architectures via mlp_hidden_sizes/mlp_position:
-    no MLP (a single trained linear layer), MLP "early" (skip-connected
-    lagged inputs join before the hidden layer), MLP "late" (lagged
-    inputs join only right before the final output layer).
+Reference: H. Jaeger, "The 'echo state' approach to analysing and training
+recurrent neural networks", GMD Report 148, 2001.
 """
 
 import logging
@@ -62,15 +21,12 @@ logger = get_logger(__name__)
 
 
 class EchoStateReservoir(nn.Module):
-    """One fixed-weight leaky-integrator reservoir, unrolled over a window.
+    """Fixed-weight leaky reservoir, reset and unrolled for each input window.
 
-    :ivar kernel: [input_size, units], input -> reservoir (frozen,
-        glorot_uniform initialized).
-    :ivar recurrent_kernel: [units, units], reservoir -> reservoir, sparse
-        (connectivity) and spectral-radius-scaled so the echo state property
-        holds (frozen, glorot_uniform initialized before masking/scaling).
-        Used TRANSPOSED in forward() -- see module docstring.
-    :ivar bias: [units] or None (frozen, zero-initialized).
+    :ivar kernel: [input_size, units] frozen Xavier input weights.
+    :ivar recurrent_kernel: [units, units] frozen sparse, spectral-radius-scaled
+        weights; transposed in forward().
+    :ivar bias: [units] zero bias, or None.
     """
 
     def __init__(self, input_size: int, units: int, connectivity: float = 0.1,
@@ -114,27 +70,16 @@ class EchoStateReservoir(nn.Module):
 
 
 class Wesn(nn.Module):
-    """WESN Q-network: LayerNorm(window of raw input vectors) -> reservoir's
-    final state + the window's last `win_len` raw (normalized) inputs
-    ("recent", bypassing the reservoir) -> readout -> one Q-value per
-    action. Only the reservoir (kernel/recurrent_kernel/bias) is frozen;
-    LayerNorm and every readout layer train.
+    """Normalize an input window and combine reservoir state with recent inputs.
 
-    mlp_hidden_sizes/mlp_position select one of three readout architectures:
-      mlp_hidden_sizes=() (default) -- NO MLP: a single trained Linear over
-        [state, recent] directly.
-      mlp_hidden_sizes non-empty, mlp_position="early" (default when an MLP
-        is used) -- [state, recent] concatenated FIRST, then chained
-        Linear+ReLU per entry in mlp_hidden_sizes (one entry = 1 hidden
-        layer, two entries = 2, etc. -- same convention as algorithm/mlp.py's
-        Mlp, reused here directly), then the final Linear -- the raw input
-        and reservoir output are fused immediately.
-      mlp_hidden_sizes non-empty, mlp_position="late" -- the reservoir
-        state ALONE goes through the SAME chained Linear+ReLU hidden stack
-        first; `recent` joins only by concatenation right before the final
-        Linear (not reused from Mlp, since Mlp's own final layer is
-        deliberately activation-free -- the "late" trunk needs a ReLU
-        after every hidden layer including its last).
+    The reservoir is frozen; LayerNorm and readout layers are trainable.
+    Readout options:
+    - Empty mlp_hidden_sizes: linear readout of [state, recent].
+    - "early": concatenate [state, recent] before the Linear/ReLU hidden stack.
+    - "late": process state through the hidden stack, then concatenate recent
+      inputs before the final linear layer.
+
+    Each entry in mlp_hidden_sizes specifies one hidden-layer width.
     """
 
     def __init__(self, input_size: int, output_size: int, units: int,
@@ -178,9 +123,7 @@ class Wesn(nn.Module):
         inputs = self.norm(inputs)
         reservoir_state = self.reservoir(inputs)
 
-        # Raw lagged (normalized) inputs at the window's last step: lag 0
-        # (current) ... lag win_len-1 -- the WESN skip connection, bypassing
-        # the reservoir entirely.
+        # Skip connection: concatenate normalized inputs from lag 0 to win_len - 1.
         lagged = [inputs[:, inputs.shape[1] - 1 - k, :] for k in range(self.win_len)]
         logger.debug("Wesn.forward: reservoir_state shape=%s, %d lagged inputs",
                     tuple(reservoir_state.shape), len(lagged))

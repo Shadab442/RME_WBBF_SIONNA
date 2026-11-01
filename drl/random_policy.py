@@ -1,11 +1,4 @@
-"""Baseline: pick a uniformly random tilt index per sector every interval.
-
-Never learns -- exists as a cheap sanity check that the rest of the
-pipeline (state computation, reward, training loop, plotting) is wired up
-correctly, independent of whether Dqn is actually learning
-anything. If Dqn can't beat this, something is likely broken,
-not just "undertrained."
-"""
+"""Untrained baseline that samples a uniform random tilt index per sector."""
 
 import random
 

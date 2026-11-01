@@ -1,9 +1,5 @@
-"""DQN: one fully separate Double-DQN learner (own network, target
-network, optimizer, replay buffer) per sector -- no parameter sharing.
-Simplest possible MARL baseline: 21 sectors learning completely
-independently of each other, coordinated only implicitly through the
-shared environment (a sector's reward already reflects the interference
-its neighbors cause, via the overshoot term).
+"""Independent Double-DQN learners with separate networks, optimizers,
+and replay buffers for each sector.
 """
 
 import logging
@@ -44,35 +40,16 @@ class Dqn(TiltPolicy):
         device: str = "cpu",
         expose_diagnostics: bool = False,
     ):
-        """
-        :param algorithm_seed: seeds EVERYTHING algorithm-side
-        :param train_steps_per_interval: gradient steps taken per sector at
-            each observe() call
-        :param expose_diagnostics: if True, act() also populates
-            last_decision_info (see TiltPolicy's own docstring) with the
-            full Q-vector even on exploratory/forced-random steps -- costs
-            one extra forward pass per such step (none on a greedy step,
-            which already computes it). False (default): epsilon/
-            exploratory are still recorded for free, but q_values stays
-            None on those steps -- zero added cost.
-        :param model: "mlp" | "wesn". MLP is a stateless per-sample Q-network
-            (hidden_sizes only). WESN is a fixed random reservoir + one
-            trained readout that reads a WINDOW of a sector's own last
-            sequence_length decisions (see algorithm/gradient_based_wesn.py) -- gives the
-            Q-network short-term memory across a sector's own history,
-            which plain MLP lacks.
-        :param sequence_length: wesn only -- window length (in this
-            sector's own real decisions, not raw slots) fed through the
-            reservoir each act()/learn() call.
-        :param wesn: dict of Wesn kwargs (units, connectivity, leaky,
-            spectral_radius, win_len, mlp_hidden_sizes, mlp_position) -- wesn only.
-        :param num_features: int (same width for every sector) OR a
-            [num_sectors] list of per-sector widths -- e.g. a sector with
-            fewer than 4 neighbors getting a smaller state than one with
-            all 4. Each sector already gets its own fully separate network
-            (no parameter sharing), so a per-sector input width is a
-            straightforward per-sector network-construction choice, not an
-            architectural conflict.
+        """Configure independent per-sector Q-networks.
+
+        :param algorithm_seed: seed for algorithm-side Python and PyTorch randomness.
+        :param train_steps_per_interval: gradient steps per sector per observe() call.
+        :param expose_diagnostics: compute Q-values on exploratory steps when a
+            complete input is available; adds a forward pass on those steps.
+        :param model: "mlp" for individual observations or "wesn" for input windows.
+        :param sequence_length: WESN window length in per-sector decisions.
+        :param wesn: keyword arguments forwarded to Wesn.
+        :param num_features: shared input width or a list of per-sector widths.
         """
         super().__init__()
 
@@ -92,7 +69,7 @@ class Dqn(TiltPolicy):
         self.epsilon_decay_rate = epsilon_decay_rate
         self.gamma = gamma
 
-        # DL parameters
+        # Network parameters
         self.model = model
         self.sequence_length = sequence_length
         self.batch_size = batch_size
@@ -101,11 +78,11 @@ class Dqn(TiltPolicy):
         # Count of valid decision transitions completed per sector 
         self.sector_decision_intervals = np.zeros(num_sectors, dtype=np.int64)
 
-        # Others
+        # Device and diagnostics
         self.device = device
         self.expose_diagnostics = expose_diagnostics
 
-        # One shared dedicated rng for all algorithm-side
+        # Seed algorithm-side randomness.
         self.rng = random.Random(algorithm_seed)
         torch.manual_seed(algorithm_seed)
 
@@ -123,7 +100,7 @@ class Dqn(TiltPolicy):
         # Target networks
         self.targets = [make_network(num_features_per_sector[s]).to(device) for s in range(num_sectors)]
 
-        # Load models in policy and target networks
+        # Initialize target networks from policy networks.
         for target, network in zip(self.targets, self.networks):
             target.load_state_dict(network.state_dict())
 
@@ -143,7 +120,7 @@ class Dqn(TiltPolicy):
                    f"hidden_sizes={hidden_sizes}" if model == "mlp" else f"sequence_length={sequence_length}",
                    device)
 
-    # Exploration and Exploitation
+    # Action selection
     def _epsilon(self, sector):
         epsilon = max(self.epsilon_end, self.epsilon_start * self.epsilon_decay_rate ** self.sector_decision_intervals[sector])
         logger.debug("Dqn._epsilon: exploration rate=%s", epsilon)
@@ -151,26 +128,15 @@ class Dqn(TiltPolicy):
         return epsilon
 
     def _build_state(self, sector, observations):
-        """The [1, ...] network input for `sector`, or None if a real one
-        can't be formed yet (wesn only -- fewer than sequence_length-1 past
-        decisions buffered). Shared by act()'s own exploit branch and by
-        the diagnostics-only extra forward pass on exploratory/forced-
-        random steps, so both use the exact same state-construction logic.
-        """
+        """Build a batched sector input, or return None during WESN warm-up."""
         if self.model == "wesn":
             buffer = self.buffers[sector]
-            # Need sequence_length-1 past decisions buffered -- plus the
-            # current observation, that's a full sequence_length window.
+            # A full window needs the current observation and sequence_length - 1 past
+            # observations.
             n_history = self.sequence_length - 1
             if len(buffer) < n_history:
                 return None
-            # sequence_length=1 means no past history at all (a length-1
-            # window is just the current observation) -- skip recent()
-            # entirely rather than ask it for 0 items from a possibly
-            # still-empty buffer, which has no feature-width to fall back
-            # on if it's never stored anything yet (see ReplayBuffer.
-            # recent's own n=0 handling for what it CAN infer once the
-            # buffer is non-empty).
+            # A length-one window needs no buffered history.
             if n_history == 0:
                 state_seq = observations[sector][None]
             else:
@@ -188,18 +154,17 @@ class Dqn(TiltPolicy):
                   else np.array(default_action, dtype=np.int64).copy())
         self.last_decision_info = {}
 
-        # for each sector
         for sector, network in enumerate(self.networks):
             # Choose default action if observation is not meaningful
             if mask is not None and not mask[sector]:
                 logger.debug("Dqn.act: No meaningful observation, choosing default action")
                 continue
 
-            # epsilon calculation for choosing exploration or exploitation
+            # Exploration probability
             epsilon = self._epsilon(sector) if training else 0.0
             info = {"epsilon": epsilon, "exploratory": False, "q_values": None}
 
-            # If exploration, choose random action
+            # Explore with a random action.
             if training and self.rng.random() < epsilon:
                 actions[sector] = self.rng.randrange(self.num_actions)
                 info["exploratory"] = True
@@ -212,10 +177,10 @@ class Dqn(TiltPolicy):
                 logger.debug("Dqn.act: choosing random action")
                 continue
 
-            # If exploitation, choose model based action
+            # Select the highest-valued action.
             state = self._build_state(sector, observations)
             if state is None:
-                # wesn only: not enough buffered history yet for a real window
+                # Use a random action until the WESN history is complete.
                 actions[sector] = self.rng.randrange(self.num_actions)
                 info["exploratory"] = True
                 self.last_decision_info[sector] = info
@@ -223,7 +188,7 @@ class Dqn(TiltPolicy):
                 continue
             logger.debug("Dqn.act: choosing model based action")
 
-            # One hot encoding -> action index
+            # Convert the maximum-Q position to an action index.
             with torch.no_grad():
                 q = network(state)
                 actions[sector] = int(q.argmax(1).item())
@@ -243,10 +208,7 @@ class Dqn(TiltPolicy):
             if mask is not None and not mask[sector]:
                 continue  # not a real transition -- discard rather than learn from it
 
-            # Update replay buffer -- unconditional, even if training=False,
-            # so a stretch of eval/warm-up calls still keeps the wesn
-            # model's own windowed history (buffer.recent(), see act())
-            # current instead of stale once training resumes.
+            # Record evaluation transitions too, so WESN history stays current.
             buffer.add(observations[sector], actions[sector], rewards[sector],
                       next_observations[sector], float(terminal))
             logger.debug("Dqn.observe: Observation: %s, Action: %s, Reward: %s, Next Observation: %s",
@@ -278,12 +240,11 @@ class Dqn(TiltPolicy):
     def _learn(self, sector):
         logger.function("Dqn._learn start: sector=%d", sector)
 
-        # Read transtion from the replay buffer
+        # Sample replay transitions.
         obs, actions, rewards, next_obs, dones = self.buffers[sector].sample(self.batch_size)
 
-        # wesn's obs/next_obs are [batch, sequence_length, features] windows;
-        # only the window's LAST action/reward/done is the real training
-        # target -- the earlier steps are just recurrent context.
+        # WESN windows have shape [batch, sequence_length, features].
+        # Only the final transition supplies the action, reward, and terminal target.
         if self.model == "wesn":
             actions = actions[:, -1]
             rewards = rewards[:, -1]
@@ -313,7 +274,7 @@ class Dqn(TiltPolicy):
             logger.debug("_learn: sector=%d chosen_q mean=%.4f target_q mean=%.4f",
                         sector, chosen_q.mean().item(), target_q.mean().item())
 
-        # loss
+        # Loss
         loss = torch.nn.functional.smooth_l1_loss(chosen_q, target_q)
         if not torch.isfinite(loss):
             logger.warning("_learn: sector=%d non-finite loss=%s", sector, loss.item())

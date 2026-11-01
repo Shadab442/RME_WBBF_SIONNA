@@ -1,28 +1,8 @@
 """Per-sector electrical tilt controllers.
 
-Every controller here derives from ``TiltController`` (right below): pick a
-starting tilt (``initial_select``), then advance it interval over interval
-(``update``). Each subclass's own initial_select()/update() parameter list
-reflects what THAT controller actually needs -- Adaptive Legacy needs raw
-geometry+power, RL needs observations+reward -- deliberately not forced to
-a common signature, since those inputs differ in KIND, not just naming;
-what's shared is the lifecycle contract (these two method names) and, for
-each, a single persistent per-sector tilt state advanced by ``update``.
-
-Exactly two algorithms exist in this codebase (2026-09-22 -- Dynamic Local
-Causal, No Tilt, and both the old coordinate-ascent Oracle AND its CP-SAT
-replacement are all deleted; CP-SAT wasn't earning its own real-world cost
-relative to the baseline pipeline, so it was dropped rather than kept as a
-fourth comparison method. Nothing else is kept):
-
-* ``AdaptiveLegacyTiltController``: Reactive rule-based per-sector RET
-  controller, scored at the current tilt and updated once per interval
-  using measurements pooled over that interval.
-
-* ``RLTiltController``: Independent per-sector RL based tilt controller
-  (DQN, or RandomPolicy for the untrained baseline -- see drl/factory.py),
-  scored at the current tilt and updated from pooled measurements to
-  select tilts for the next interval.
+Adaptive Legacy uses coverage and overshoot thresholds. RLTiltController
+connects simulation observations and rewards to DQN, PPO, or random policies,
+with separate decide()/learn() calls and a combined update() convenience method.
 """
 
 import numpy as np
@@ -33,10 +13,7 @@ logger = get_logger(__name__)
 
 
 class TiltController:
-    """Common lifecycle every per-sector tilt controller in this project
-    follows: ``initial_select()`` picks the starting tilt, ``update()``
-    advances it thereafter.
-    """
+    """Base interface for selecting initial tilts and updating them over time."""
 
     def initial_select(self, *args, **kwargs):
         raise NotImplementedError
@@ -46,42 +23,16 @@ class TiltController:
 
 
 class AdaptiveLegacyTiltController(TiltController):
-    """
-    Reactive per-sector electrical-tilt controller inspired by classical
-    rule-based RET schemes, particularly the fuzzy-logic framework of
-    Buenestado et al. (IEEE TVT, 2017). 
+    """Reactive tilt control inspired by rule-based RET (Buenestado et al., 2017).
 
-    Two indicators are computed independently for each sector at every control
-    interval:
+    Increase downtilt for excessive overshoot; decrease it for poor edge
+    coverage. When both thresholds are exceeded, act on the larger normalized
+    severity (value / threshold). Otherwise hold the current tilt.
 
-    * Overshoot (``n_os``): fraction of all UEs that are served by another
-    sector, lie beyond ``distance_threshold_m`` from the considered sector,
-    and still receive power from it within ``overlap_margin_db`` of their
-    serving-sector power.
+    Inputs are overshoot and edge-coverage fractions from KpiManager; the rule
+    uses direct thresholds without fuzzy membership functions.
 
-    * Bad coverage (``r_bc``): among the considered sector's own edge UEs,
-    defined by ``edge_percentile``, the fraction whose SINR is below
-    ``coverage_threshold_db``.
-
-    The controller applies the following rule per sector:
-
-    * downtilt if overshoot is high and edge coverage is acceptable;
-    * uptilt if edge coverage is poor and overshoot is acceptable;
-    * otherwise hold the current tilt -- UNLESS both indicators are flagged
-      simultaneously, in which case the tilt moves toward whichever
-      indicator is proportionally further past its own threshold (severity
-      = value / threshold), rather than holding. A pure hold on "both
-      flagged" was found (2026-09-22) to deadlock the controller
-      permanently at its initial tilt whenever the two thresholds are not
-      both loose enough for some tilt to clear coverage_problem before
-      interference_problem does on the way up from theta_min -- exactly the
-      failure mode observed under the current network config, where
-      coverage_problem was structurally true across the entire tilt sweep.
-
-    No fuzzy membership functions or defuzzification are used in Threshold
-    comparisons. No overlap indicators.
-
-    :ivar tilt_deg: [num_sectors] current tilt per sector.
+    :ivar tilt_deg: [num_sectors] current electrical tilts [deg].
     """
 
     def __init__(
@@ -130,24 +81,18 @@ class AdaptiveLegacyTiltController(TiltController):
         self.bc_threshold = bc_threshold
 
     def initial_select(self) -> np.ndarray:
-        """The starting tilt"""
+        """Return initial tilt angles [deg]."""
         return self.tilt_deg
 
     def update(self, overshoot_per_sector: np.ndarray, per_sector_coverage: np.ndarray,
               has_data: np.ndarray = None) -> np.ndarray:
-        """Advance ``self.tilt_deg`` by one interval and return it -- pure
-        decision logic; the measurement (n_os/r_bc's ingredients) is
-        KpiManager.compute_ue_kpis's job (overshoot + edge-restricted
-        per_sector_coverage), called by the caller before this.
+        """Update tilt angles from externally computed coverage and overshoot.
 
-        :param overshoot_per_sector: [num_sectors] n_os, from
-            compute_ue_kpis(..., distance_threshold_m=..., overlap_margin_db=...)
-        :param per_sector_coverage: [num_sectors] edge-restricted GOOD-coverage
-            fraction, from compute_ue_kpis(..., edge_percentile=...) -- r_bc
-            (bad-coverage fraction) is 1 minus this.
-        :param has_data: [num_sectors] bool, optional -- False marks a sector
-            with no real observation this interval (e.g. zero served UEs). 
-            That sector's tilt is reset to 0 deg
+        :param overshoot_per_sector: [num_sectors] overshoot fractions.
+        :param per_sector_coverage: [num_sectors] good-coverage fractions for edge UEs;
+            bad coverage is one minus this value.
+        :param has_data: optional [num_sectors] bool; False resets that tilt to 0 deg.
+        :output: [num_sectors] updated tilt angles.
         """
         logger.function("AdaptiveLegacyTiltController.update start")
         n_os = np.nan_to_num(overshoot_per_sector, nan=0.0)
@@ -159,32 +104,34 @@ class AdaptiveLegacyTiltController(TiltController):
         logger.debug("AdaptiveLegacyTiltController.update: interference_problem=%d coverage_problem=%d sectors",
                     int(interference_problem.sum()), int(coverage_problem.sum()))
 
-        # Both flagged at once: act on whichever is proportionally further
-        # past its own threshold instead of holding (a hold here can
-        # deadlock the tilt permanently -- see class docstring).
+        # If both problems are present, prioritize the larger normalized severity.
         both_problems = interference_problem & coverage_problem
         os_severity = n_os / self.os_threshold
         bc_severity = r_bc / self.bc_threshold
         tiebreak_downtilt = both_problems & (os_severity >= bc_severity)
         tiebreak_uptilt = both_problems & (os_severity < bc_severity)
 
-        # Increasing downtilt solves overshoot
+        # Increase downtilt for excessive overshoot.
         increase_downtilt = (interference_problem & ~coverage_problem) | tiebreak_downtilt
 
-        # Decreasing downtilt solves coverage
+        # Decrease downtilt for poor coverage.
         decrease_downtilt = (coverage_problem & ~interference_problem) | tiebreak_uptilt
 
         # Final tilt
         delta_tilt = increase_downtilt * self.tilt_step_deg + decrease_downtilt * (-self.tilt_step_deg)
+        if has_data is not None:
+            # No data (e.g. a zero-neighbor boundary sector with an undefined overshoot
+            # metric) means no decision evidence -- hold the current tilt, the same
+            # fallback RLTiltController.decide() uses, instead of forcing an out-of-sweep
+            # value that silently overrides theta_min_deg/theta_max_deg for every such
+            # sector on every interval.
+            delta_tilt = np.where(has_data, delta_tilt, 0.0)
+            if not has_data.all():
+                logger.warning("AdaptiveLegacyTiltController.update: %d sector(s) with no data, tilt held",
+                              int((~has_data).sum()))
         self.tilt_deg = np.clip(self.tilt_deg + delta_tilt, self.theta_min_deg, self.theta_max_deg)
         logger.debug("AdaptiveLegacyTiltController.update: %d sectors changed tilt",
                     int((delta_tilt != 0).sum()))
-
-        if has_data is not None:
-            self.tilt_deg = np.where(has_data, self.tilt_deg, 0.0)
-            if not has_data.all():
-                logger.warning("AdaptiveLegacyTiltController.update: %d sector(s) with no data, tilt reset to 0",
-                              int((~has_data).sum()))
 
         logger.function("AdaptiveLegacyTiltController.update end")
         return self.tilt_deg
@@ -197,15 +144,11 @@ class RLTiltController(TiltController):
     """
 
     def __init__(self, policy, num_sectors: int, initial_tilt_idx: int = 0, variable_size: bool = False):
-        """:param variable_size: if True, observations are a per-sector
-            LIST of possibly different-length 1D arrays (e.g. sectors with
-            fewer than 4 neighbors getting a smaller state) rather than one
-            dense [num_sectors, num_features] array -- policy.act()/observe()
-            already index one sector at a time so they need no change, but
-            this class's own _prev_observations bookkeeping (normally a
-            single dense array with boolean-mask batch updates, which
-            requires uniform per-sector width) switches to an explicit
-            per-sector list with per-sector loops instead.
+        """Configure policy bookkeeping.
+
+        :param variable_size: use a list of per-sector 1D observation arrays when
+            feature widths differ; otherwise use a dense [num_sectors, num_features]
+            array.
         """
         self.policy = policy
         self.variable_size = variable_size
@@ -215,40 +158,19 @@ class RLTiltController(TiltController):
         self._prev_valid = np.zeros(num_sectors, dtype=bool)
 
     def initial_select(self) -> np.ndarray:
-        """The starting tilt INDEX"""
+        """Return initial action-grid indices."""
         return self.tilt_idx
 
     def learn(self, observations: np.ndarray, rewards: np.ndarray, training: bool,
              has_data: np.ndarray = None, schedule: np.ndarray = None, terminal: bool = False) -> None:
-        """Stores the transition (self._prev_observations/_prev_actions --
-        this sector's own previously stored action -- -> rewards/
-        observations) for scheduled+valid sectors. Does NOT pick a new
-        action -- call decide() separately for that (update() below fuses
-        both, in that order, for the ordinary "next_state" convention).
+        """Record outcomes for scheduled sectors with valid initial and result states.
 
-        :param observations: [num_sectors, num_features] dense array, OR --
-            if variable_size -- a [num_sectors] list of per-sector 1D
-            arrays (possibly different widths). This is the RESULT
-            observation the stored transition's reward/outcome corresponds
-            to -- under "current_state" reward timing this is NOT
-            necessarily the same array passed to the decide() call that
-            picked the action being credited.
-        :param rewards: [num_sectors], only meaningful for scheduled
-            sectors -- reward from each scheduled sector's own previously
-            stored action.
-        :param training: if True, learn from each scheduled sector's
-            completed transition; if False, don't learn (still called
-            every interval regardless -- see RLTiltController.update's own
-            docstring for why "record but don't train" still matters for a
-            policy with recurrent/windowed state).
-        :param has_data: [num_sectors] bool, optional -- False marks a
-            sector with no real observation this call. A transition is
-            added to experience only if both the state it started from
-            (this sector's own last-stored validity) and the outcome it
-            produced (this call's has_data) had real data.
-        :param schedule: [num_sectors] bool, optional -- False means this
-            sector's window hasn't closed yet this call; nothing is
-            recorded for it.
+        :param observations: result observations, either a dense
+            [num_sectors, num_features] array or per-sector arrays in variable_size mode.
+        :param rewards: [num_sectors] rewards for the previously cached actions.
+        :param training: enable policy learning; False still updates policy history.
+        :param has_data: optional [num_sectors] validity mask for result observations.
+        :param schedule: optional [num_sectors] bool; False skips transition recording.
         """
         logger.function("RLTiltController.learn start: training=%s terminal=%s", training, terminal)
         num_sectors = len(observations)
@@ -268,26 +190,14 @@ class RLTiltController(TiltController):
 
     def decide(self, observations: np.ndarray, training: bool,
               has_data: np.ndarray = None, schedule: np.ndarray = None) -> np.ndarray:
-        """Picks a new tilt from `observations` for scheduled+has_data
-        sectors (every other sector holds its previous tilt), and caches
-        (observations, action, has_data) as this sector's own
-        "previously stored action" for the NEXT learn() call to credit.
-        Does NOT store a training transition itself -- call learn()
-        separately for that.
+        """Select actions and cache decision inputs for the next learn() call.
 
-        :param observations: [num_sectors, num_features] dense array, OR --
-            if variable_size -- a [num_sectors] list of per-sector 1D
-            arrays. This is the DECISION input -- under "current_state"
-            reward timing, a forecast of the CURRENT interval (e.g.
-            predicted occupancy), not necessarily the same array learn()
-            is later called with.
-        :param has_data: [num_sectors] bool, optional -- False marks a
-            sector with no real observation this call; it holds its
-            previous tilt, same fallback as "not scheduled".
-        :param schedule: [num_sectors] bool, optional -- False means this
-            sector's window hasn't closed yet this call; it holds
-            ``self.tilt_idx`` unchanged and its stored previous-state is
-            left untouched.
+        :param observations: decision observations, either a dense
+            [num_sectors, num_features] array or per-sector arrays in variable_size mode.
+        :param has_data: optional validity mask; False holds the previous tilt.
+        :param schedule: optional scheduling mask; False preserves tilt and cached state.
+
+        Only scheduled sectors with valid observations select new actions.
         """
         logger.function("RLTiltController.decide start: training=%s", training)
         num_sectors = len(observations)
@@ -298,9 +208,7 @@ class RLTiltController(TiltController):
         logger.debug("RLTiltController.decide: scheduled=%d/%d has_data=%d/%d",
                     int(schedule.sum()), num_sectors, int(has_data.sum()), num_sectors)
 
-        # Only a scheduled sector with real data gets to pick a new tilt;
-        # every other masked sector (not yet scheduled, OR scheduled but
-        # dataless) holds its previous tilt via default_action=self.tilt_idx.
+        # Masked sectors hold their previous tilt.
         act_mask = schedule & has_data
         actions = self.policy.act(observations, training, mask=act_mask, default_action=self.tilt_idx)
 
@@ -324,14 +232,6 @@ class RLTiltController(TiltController):
     def update(self, observations: np.ndarray, rewards: np.ndarray, training: bool,
               has_data: np.ndarray = None, schedule: np.ndarray = None,
               terminal: bool = False) -> np.ndarray:
-        """The ordinary "next_state" convention, fused: learn() from the
-        PREVIOUS action using `observations`/`rewards`, THEN decide() the
-        NEXT action from that SAME `observations` array -- i.e. reward is
-        credited to the previous action, and the same measurement that
-        confirmed it also becomes the input for what comes next. See
-        decide()/learn()'s own docstrings for the split, "current_state"-
-        reward-timing version, where the two calls use DIFFERENT
-        observation arrays and can happen in either order.
-        """
+        """Learn the cached action's outcome, then decide the next action from the same observations."""
         self.learn(observations, rewards, training, has_data, schedule, terminal)
         return self.decide(observations, training, has_data, schedule)

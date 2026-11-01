@@ -5,15 +5,10 @@ from helpers.utils import get_logger
 logger = get_logger(__name__)
 
 class ReplayBuffer:
-    """Fixed-capacity transition replay.
+    """Fixed-capacity replay of transitions in insertion order.
 
-    Transitions are appended in real temporal order for whatever this
-    buffer belongs to (e.g. one sector's own successive decisions under
-    Dqn's async schedule). A transition's gap_before marks that it is NOT
-    a genuine temporal successor of the item before it (an episode ended,
-    or an interval was skipped/masked in between) -- sample()'s windowed
-    path and contiguous_recent_length() use this so a recurrent window
-    never silently splices two unrelated stretches of history together.
+    Sampling returns individual transitions or adjacent windows. gap_before
+    flags are stored separately; sampling and recent() do not filter on them.
     """
 
     def __init__(self, capacity, rng, sequence_length=None):
@@ -28,17 +23,7 @@ class ReplayBuffer:
         self.gaps = deque(maxlen=capacity)
         self.rng = rng
         self.sequence_length = sequence_length
-        # list(deque) materialization cache (2026-09-30) -- sample() used to
-        # pay this conversion EVERY call, but Dqn.observe() calls sample()
-        # train_steps_per_interval times (up to 100) per single add(), so
-        # the exact same full-buffer conversion was being redone up to 100x
-        # for identical buffer contents. Cost scales with current buffer
-        # size (toward capacity, e.g. 10000), so this made training
-        # progressively, severely slower over a run as the buffer filled --
-        # measured ~13s/interval near-empty vs. ~90s/interval once full.
-        # Invalidated on add() (the only mutator), rebuilt lazily on the
-        # next sample() -- reduces ~100 redundant O(n) conversions/interval
-        # to 1.
+        # Cache the deque as a list for repeated sampling; invalidate on add().
         self._items_cache = None
 
     def add(self, *transition, gap_before=False):
@@ -50,11 +35,7 @@ class ReplayBuffer:
         logger.function("ReplayBuffer.sample start: batch_size=%d sequence_length=%s",
                         batch_size, self.sequence_length)
         if self.sequence_length is None:
-            # Sampling directly from self.items (a deque) would cost
-            # O(batch_size * len(items)): random.sample's own large-population
-            # path indexes the deque by position batch_size times, and deque
-            # indexing is O(n) (not O(1) like a list) -- same class of bug as
-            # the windowed path above, fixed the same way (materialize once).
+            # List indexing avoids repeated linear-time deque lookups.
             if self._items_cache is None:
                 self._items_cache = list(self.items)
             samples = self.rng.sample(self._items_cache, batch_size)
@@ -64,8 +45,7 @@ class ReplayBuffer:
             logger.function("ReplayBuffer.sample end")
             return result
 
-        # Sequence sampling: batch_size DISTINCT contiguous windows of
-        # length sequence_length (distinct START positions, withoutreplacement
+        # Sample distinct window start positions without replacement.
         if self._items_cache is None:
             self._items_cache = list(self.items)
         items = self._items_cache
@@ -87,12 +67,9 @@ class ReplayBuffer:
         return result
 
     def recent(self, n):
-        """This buffer's last n transitions' obs.
+        """Return observations from the last n stored transitions.
 
-        :param n: n=0 returns a genuinely EMPTY (0, feature_dim) array --
-            Python's own list[-0:] equals list[0:] (the WHOLE list, since
-            -0 == 0), not "the last zero items", so this needs an explicit
-            guard rather than relying on negative-index slicing.
+        For n=0, return shape [0, feature_dim], or [0, 0] if the buffer is empty.
         """
         if n == 0:
             feature_dim = self.items[0][0].shape[0] if self.items else 0

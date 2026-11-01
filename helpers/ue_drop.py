@@ -12,9 +12,9 @@ logger = get_logger(__name__)
 
 
 class UeDropper:
-    """simply stores the fixed context required for every UE draw.
+    """Store shared topology, device, and sampling context for UE placement.
 
-    :ivar topology: a :class:`~helpers.cellular_topology.CellularTopology`.
+    :ivar topology: CellularTopology used for placement constraints.
     """
 
     def __init__(self, topology, dtype=None, device=None, generator=None):
@@ -25,50 +25,36 @@ class UeDropper:
 
     def disk_offset(self, radius: float, num_points: int, angle_center: float = None,
                     angle_half_width: float = None) -> torch.Tensor:
-        """Uniform-random (x, y) offsets within a disk of the given radius --
-        r=R*sqrt(U), so area density is uniform. theta is drawn over the full
-        circle by default, or restricted to the wedge
-        [angle_center - angle_half_width, angle_center + angle_half_width]
-        [rad] if both are given.
+        """Sample area-uniform offsets within a disk or angular wedge.
+
+        Use r = radius*sqrt(U). If supplied, angle_center and angle_half_width
+        restrict the angle to center +/- half-width [rad].
         """
 
         logger.function("disk_offset start: radius=%.2f num_points=%d", radius, num_points)
 
-        # Radius that makes the points uniformly distributed over the area of the disk
+        # Use sqrt(U) for uniform area density.
         r = radius * torch.sqrt(torch.rand(num_points, dtype=self.dtype, device=self.device, generator=self.generator))
 
-        # Uniformly distributed angle -- independent draw from r, not reused,
-        # or (r, theta) collapses onto a spiral instead of filling the disk
+        # Draw angle independently of radius to avoid correlated placement.
         u = torch.rand(num_points, dtype=self.dtype, device=self.device, generator=self.generator)
         if angle_center is None:  # over the entire circle
             theta = 2.0 * math.pi * u
-        else:  # over the sector edge
+        else:  # Within the angular wedge
             theta = angle_center + angle_half_width * (2.0 * u - 1.0)
         logger.debug("disk_offset: wedge_restricted=%s", angle_center is not None)
 
-        # return disk offsets
         offsets = torch.stack([r * torch.cos(theta), r * torch.sin(theta)], dim=-1)
         logger.function("disk_offset end: shape=%s", tuple(offsets.shape))
         return offsets
 
     def ellipse_offset(self, radial_radius: float, tangential_radius: float, num_points: int,
                        radial_dir: torch.Tensor) -> torch.Tensor:
-        """Uniform-random (x, y) offsets within an ellipse whose semi-axes
-        are radial_radius (along radial_dir, PER-POINT) and
-        tangential_radius (perpendicular to it) -- same area-uniform
-        r=sqrt(U) trick as disk_offset, just affinely stretched into two
-        independent axes instead of one shared radius. Exists so a
-        cluster's member scatter can be compressed along the radial
-        (site-distance) direction specifically -- the only direction
-        hotspot_region_membership's near/mid/far cut actually cares about
-        -- while staying as wide as before tangentially, rather than
-        shrinking the scatter isotropically and losing area in a direction
-        that was never the problem.
+        """Sample area-uniform offsets in individually oriented ellipses.
 
-        :param radial_dir: [num_points, 2] unit vectors, one per point --
-            typically (ref_point - its own home site) normalized, since
-            near/mid/far membership is purely radial distance from the
-            site, not a fixed sector-wide direction.
+        :param radial_dir: [num_points, 2] unit radial vectors.
+        :param radial_radius: semi-axis along radial_dir [m].
+        :param tangential_radius: perpendicular semi-axis [m].
         """
         logger.function("ellipse_offset start: radial_radius=%.2f tangential_radius=%.2f num_points=%d",
                         radial_radius, tangential_radius, num_points)
@@ -85,17 +71,11 @@ class UeDropper:
                      min_dist_from_site: float = None, angle_center: float = None,
                      angle_half_width: float = None, radial_dir: torch.Tensor = None,
                      tangential_radius: float = None) -> torch.Tensor:
-        """For each row in centers [N, 2], samples a random disk offset such
-        that centers[i] + offset lies within the topology's real hex-grid
-        footprint, rejecting and resampling per-point as needed.
+        """Sample offsets around centers [N, 2] subject to coverage and site clearance.
 
-        :param radial_dir: [N, 2] unit vectors, one per row of centers --
-            when given, samples an ellipse_offset (radius=radial semi-axis,
-            tangential_radius=the other) instead of an isotropic
-            disk_offset; mutually exclusive with angle_center/
-            angle_half_width (unused when radial_dir is given). None
-            (default): the original isotropic disk_offset behavior,
-            unchanged for every other caller.
+        :param radial_dir: optional [N, 2] unit vectors; selects elliptical sampling
+            with radius as radial semi-axis and tangential_radius as the other.
+            Otherwise use disk sampling with optional angular limits.
         """
         logger.function("valid_points start: num_points=%d radius=%.2f", centers.shape[0], radius)
 
@@ -145,23 +125,15 @@ class UeDropper:
     def walk_points(self, current_xy: torch.Tensor, ref_centers: torch.Tensor, deviation_radius: float,
                     step_radius: float, max_rounds: int = 100, min_dist_from_site: float = None,
                     radial_dir: torch.Tensor = None, tangential_radius: float = None) -> torch.Tensor:
-        """Persistent per-point random walk, one step: perturbs current_xy[i]
-        by a small disk_offset(step_radius) draw, rejecting and resampling
-        just the STEP (not the whole position, unlike valid_points, which
-        always starts fresh from centers) if the result leaves the
-        deviation_radius disk around ref_centers[i], the network coverage
-        footprint, or violates min_dist_from_site. A point that still has no
-        valid step after max_rounds simply keeps its previous position for
-        this step, rather than teleporting -- the previous position was
-        already valid, so standing still is always a safe fallback.
+        """Take one bounded random-walk step per point using rejection sampling.
 
-        :param radial_dir: [N, 2] unit vectors, one per point -- when
-            given, the CONTAINMENT check (not the small step itself, which
-            stays an isotropic disk_offset(step_radius) -- too small a
-            perturbation for its own shape to matter) becomes elliptical:
-            deviation_radius is then the radial semi-axis, tangential_radius
-            the other. None (default): the original circular containment
-            check, unchanged for every other caller.
+        Candidates must stay within the reference disk/ellipse, network footprint,
+        and site-clearance limits. After max_rounds, unresolved points retain their
+        previous positions.
+
+        :param radial_dir: optional [N, 2] unit vectors for elliptical containment;
+            deviation_radius and tangential_radius define its semi-axes. The step
+            itself remains an isotropic disk sample.
         """
         logger.function("walk_points start: num_points=%d step_radius=%.2f", current_xy.shape[0], step_radius)
 
@@ -178,14 +150,11 @@ class UeDropper:
                 break
             pending = (~valid).nonzero(as_tuple=True)[0]
 
-            # Step from the ORIGINAL current position each round (not the
-            # previous round's rejected candidate), so a resample never
-            # compounds drift across rounds.
+            # Retry from the original position so rejected steps do not accumulate drift.
             offsets = self.disk_offset(step_radius, pending.shape[0])
             candidates = current_xy[pending] + offsets
 
-            # Reject points that left the cluster's own deviation_radius
-            # disk (or ellipse, if radial_dir is given) around ref_centers.
+            # Enforce the cluster disk or ellipse boundary.
             if radial_dir is not None:
                 delta = candidates - ref_centers[pending]
                 rdir = radial_dir[pending]
@@ -219,23 +188,13 @@ class UeDropper:
 
     def uniform(self, num_ut: int, ut_height: float, disk_radius: float = None,
                batch_size: int = None) -> torch.Tensor:
-        """Uniformly-at-random (x, y) UE drop, at a fixed height, over the
-        hex-grid's coverage footprint.
+        """Sample UEs uniformly over the hex-grid footprint at a fixed height.
 
-        Candidates are drawn uniformly over a disk (``r = R*sqrt(U)``,
-        ``theta = 2*pi*U``, so area density is uniform), then rejected and
-        resampled unless both:
-        - at least ``min_bs_ut_dist`` from every BS site (3GPP's minimum
-          BS-UT distance), and
-        - inside their nearest site's hexagon (so no UE lands in the disk's
-          overshoot beyond actual coverage).
+        Reject candidates outside coverage or within min_bs_ut_dist of any site.
 
-        :param disk_radius: circumscribing disk to draw candidates from;
-            defaults to ``topology.default_drop_radius``.
-        :param batch_size: if given, draws this many independent drops and
-            stacks them into ``[batch_size, num_ut, 3]``
-        :output ut_loc: ``[num_ut, 3]``, or ``[batch_size, num_ut, 3]`` if
-            ``batch_size`` is given.
+        :param disk_radius: candidate disk radius; defaults to topology.default_drop_radius.
+        :param batch_size: optional number of independent drops.
+        :output: [num_ut, 3] positions, or [batch_size, num_ut, 3] when batched.
         """
         if batch_size is not None:
             return torch.stack([self.uniform(num_ut, ut_height, disk_radius) for _ in range(batch_size)], dim=0)
@@ -295,41 +254,16 @@ class UeDropper:
     def hotspot_region_points(self, sector_idx: int, region_type: str, num_points: int,
                               deviation_radius: float, min_dist_from_site: float = None,
                               max_rounds: int = 300, tangential_radius: float = None) -> torch.Tensor:
-        """num_points FRESH (x, y) draws inside sector_idx's own
-        `region_type` ("near" | "mid" | "far") hotspot region (see
-        CellularTopology.hotspot_region_membership) -- never a fixed/reused
-        waypoint, a genuinely new point every call ("the waypoints can be
-        anywhere within the hotspot area").
+        """Sample fresh reference points in one sector's selected hotspot region.
 
-        Samples uniform (alpha, beta) in [0,1) directly instead of adapting
-        the disk-based samplers above -- the affine map to world
-        coordinates is area-preserving up to a constant Jacobian, so this
-        is uniform-over-rhombus-area, the same principle
-        build_sector_rhombus_grid's own grid layout already relies on.
+        Uniform oblique coordinates give uniform area density in the rhombus.
+        The first half of max_rounds checks sampled boundary points on the cluster
+        ellipse for region clearance. The second half relaxes that check. Raise
+        RuntimeError if the requested count still cannot be placed.
 
-        Two-pass rejection, matching valid_points/walk_points' own idiom:
-        pass 1 (preferred, first half of max_rounds) additionally requires
-        a whole ellipse around the candidate -- semi-axes deviation_radius
-        (RADIAL, along the site->candidate direction) and tangential_radius
-        (perpendicular to it; defaults to deviation_radius, i.e. a plain
-        circle, when not given) -- probed at NUM_CLEARANCE_SAMPLES points
-        on that ellipse's boundary, to ALSO classify as the same
-        region_type. near/mid/far is purely a RADIAL cutoff (see
-        hotspot_region_membership), so only the radial clearance actually
-        needs to be tight; the tangential clearance can stay as wide as
-        deviation_radius used to be without risking a member crossing into
-        a neighboring near/mid/far band. "Clearance from the boundary" is
-        checked empirically (does the whole ellipse stay in-region) rather
-        than analytically, same as before.
-        Pass 2 (fallback, second half, logged once) drops that clearance
-        check. Raises RuntimeError if even pass 2 can't fill every point
-        within max_rounds -- an explicit "this hotspot region has ~no
-        real area" detection, never a silent bad result.
-
-        :param region_type: "near" | "mid" | "far" | "near_mid" (the last
-            is CellularTopology.hotspot_region_membership's own derived
-            near|mid union, for callers that only need a coarser 2-way
-            near_mid-vs-far split).
+        :param region_type: "near", "mid", "far", or "near_mid".
+        :param deviation_radius: radial clearance semi-axis [m].
+        :param tangential_radius: perpendicular semi-axis [m]; defaults to deviation_radius.
         """
         assert region_type in ("near", "mid", "far", "near_mid"), f"Unknown region_type: {region_type!r}"
         logger.function("hotspot_region_points start: sector=%d region=%s num_points=%d",
@@ -359,10 +293,7 @@ class UeDropper:
                 dist_to_site = np.linalg.norm(xy_np - bs_xy_np[None, :], axis=-1)
                 ok = ok & (dist_to_site >= min_dist_from_site + radial_clearance)
             if radial_clearance > 0 or tang_clearance > 0:
-                # Per-candidate radial direction (site -> candidate) -- the
-                # near/mid/far cutoff only cares about this axis, so the
-                # probe ellipse is oriented individually per point, not a
-                # single sector-wide direction.
+                # Orient each clearance ellipse along its site-to-candidate direction.
                 radial_vec = xy_np - bs_xy_np[None, :]
                 norm = np.linalg.norm(radial_vec, axis=-1, keepdims=True)
                 norm = np.where(norm < 1e-9, 1.0, norm)
@@ -415,17 +346,10 @@ class UeDropper:
         return xy
 
     def cluster_centers(self, num_clusters_per_sector: int, min_dist_from_site: float = None):
-        """``num_clusters_per_sector`` cluster-center (x, y) positions for
-        EVERY sector of every site (num_bs * num_clusters_per_sector total)
-        -- exact, not an approximate/rounded split (the old num_groups-based
-        version this replaces only approximated even distribution via
-        divmod, since a network-wide total doesn't always divide evenly
-        across sites then sectors).
+        """Sample num_clusters_per_sector centers in every sector.
 
-        :param min_dist_from_site: defaults to topology.min_bs_ut_dist --
-            pass a larger, buffered value (e.g. min_bs_ut_dist + a cluster
-            radius cap) to keep the WHOLE cluster disk centered here outside
-            the exclusion zone, not just this one center point.
+        :param min_dist_from_site: site clearance [m], defaulting to topology.min_bs_ut_dist;
+            increase it by the cluster radius to buffer member placement.
         """
         logger.function("cluster_centers start: num_clusters_per_sector=%d", num_clusters_per_sector)
 
@@ -440,8 +364,7 @@ class UeDropper:
         # Sector angular region
         wedge_half_width = math.pi / num_sectors_per_site
 
-        # Cluster center generation -- num_clusters_per_sector for EVERY
-        # sector of EVERY site.
+        # Generate the requested number of centers in each sector.
         start_xy_list = []
         for site_idx in range(num_cells):
             sector_yaws = topology.bs_orientations[0, site_idx * num_sectors_per_site:
@@ -461,23 +384,14 @@ class UeDropper:
 
     def clustered(self, cluster_centers, members_per_cluster, deviation_radius: float, ut_height: float,
                  cluster_sector: np.ndarray = None, tangential_radius: float = None):
-        """generates the actual UEs around the cluster centers.
+        """Place UE members around cluster centers.
 
-        :param cluster_centers: [num_clusters, 2] (x, y) cluster center points.
-        :param members_per_cluster: int (same for every cluster) or a
-            length-``num_clusters`` list of per-cluster member counts.
-        :param deviation_radius: max per-member offset from its cluster's
-            center [m] -- the RADIAL semi-axis when cluster_sector is given
-            (an ellipse oriented per-cluster, see valid_points), else the
-            plain isotropic disk radius.
-        :param cluster_sector: [num_clusters] int, each cluster's home
-            sector -- when given (together with tangential_radius), member
-            offsets are sampled from an ellipse compressed along the
-            site->center direction instead of an isotropic disk. None
-            (default): original isotropic behavior.
-        :output: (ut_loc [num_ut, 3], member_cluster_idx [num_ut] long tensor
-            giving which cluster each member belongs to, in the same order as
-            ``cluster_centers``).
+        :param cluster_centers: [num_clusters, 2] center coordinates.
+        :param members_per_cluster: shared count or [num_clusters] member counts.
+        :param deviation_radius: disk radius [m], or radial semi-axis for ellipses.
+        :param cluster_sector: optional [num_clusters] home-sector indices; together
+            with tangential_radius, enables ellipses oriented from site to center.
+        :output: (ut_loc [num_ut, 3], member_cluster_idx [num_ut]).
         """
         logger.function("clustered start: num_clusters=%d", len(cluster_centers))
 
