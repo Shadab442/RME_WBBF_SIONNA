@@ -51,21 +51,40 @@ class LargeScaleChannel:
     def __init__(self, channel_model: SystemLevelChannel):
         self.channel_model = channel_model
 
-    def generate_state(self) -> LargeScaleState:
+    def generate_state(self, los: torch.Tensor = None, sf_db: torch.Tensor = None,
+                       depth_2d_in: torch.Tensor = None) -> LargeScaleState:
         """Read large-scale state at the current topology without resampling.
 
         Shadow fading comes from cached _lsp.sf, updated by set_topology(). Apply
         unity gain when shadow fading is disabled, matching Sionna's fast-fading
         pipeline, since the cached sample itself does not honor that flag.
+
+        Optional overrides (used for radio-map cells): los [batch, num_bs, num_ut] bool,
+        sf_db [batch, num_bs, num_ut] dB shadowing, depth_2d_in indoor depth. Without them,
+        Sionna's own draws are used.
         """
         logger.function("LargeScaleChannel.generate_state start")
         scenario = self.channel_model._scenario
+        if depth_2d_in is not None:
+            scenario._update_attr("_distance_2d_in", depth_2d_in)
+            scenario._update_attr("_distance_2d_out", scenario.distance_2d - depth_2d_in)
+            d3_in = (depth_2d_in / scenario.distance_2d) * scenario.distance_3d
+            scenario._update_attr("_distance_3d_in", d3_in)
+            scenario._update_attr("_distance_3d_out", scenario.distance_3d - d3_in)
+        if los is not None:
+            scenario._update_attr("_los", los)
+        if los is not None or depth_2d_in is not None:
+            scenario._compute_lsp_log_mean_std()
+            scenario._compute_pathloss_basic()
         pathloss_db = self.channel_model._lsp_sampler.sample_pathloss()  # [batch, num_bs, num_ue]
-        sf = self.channel_model._lsp.sf
-        if not scenario.shadow_fading_enabled:
-            sf = torch.ones_like(sf)
-        # Shadow fading is a linear power gain, so subtract its dB value from pathloss.
-        shadow_fading_db = 10.0 * torch.log10(sf)
+        if sf_db is not None:
+            shadow_fading_db = sf_db
+        else:
+            sf = self.channel_model._lsp.sf
+            if not scenario.shadow_fading_enabled:
+                sf = torch.ones_like(sf)
+            # Shadow fading is a linear power gain, so subtract its dB value from pathloss.
+            shadow_fading_db = 10.0 * torch.log10(sf)
         total_pathloss_db = pathloss_db - shadow_fading_db
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("generate_state: total_pathloss_db mean=%.2f min=%.2f max=%.2f",

@@ -67,15 +67,22 @@ class UeDropper:
         logger.function("ellipse_offset end: shape=%s", tuple(offsets.shape))
         return offsets
 
+    def _same_block(self, xy_a: torch.Tensor, xy_b: torch.Tensor) -> torch.Tensor:
+        """[N] bool: each point of xy_a lies in the same sector block as the matching point of xy_b."""
+        ids_a = self.topology.block_ids(xy_a.detach().cpu().numpy())
+        ids_b = self.topology.block_ids(xy_b.detach().cpu().numpy())
+        return torch.as_tensor(ids_a == ids_b, dtype=torch.bool, device=self.device)
+
     def valid_points(self, centers: torch.Tensor, radius: float, max_rounds: int = 100,
                      min_dist_from_site: float = None, angle_center: float = None,
                      angle_half_width: float = None, radial_dir: torch.Tensor = None,
-                     tangential_radius: float = None) -> torch.Tensor:
+                     tangential_radius: float = None, keep_in_block: bool = False) -> torch.Tensor:
         """Sample offsets around centers [N, 2] subject to coverage and site clearance.
 
         :param radial_dir: optional [N, 2] unit vectors; selects elliptical sampling
             with radius as radial semi-axis and tangential_radius as the other.
             Otherwise use disk sampling with optional angular limits.
+        :param keep_in_block: require each point to lie in the same sector block as its center.
         """
         logger.function("valid_points start: num_points=%d radius=%.2f", centers.shape[0], radius)
 
@@ -111,6 +118,10 @@ class UeDropper:
                 ).min(dim=-1).values
                 ok = ok & (nearest_dist >= min_dist_from_site)
 
+            # Keep members in their center's building block (indoor/outdoor cannot mix)
+            if keep_in_block:
+                ok = ok & self._same_block(candidates, centers[pending])
+
             # Update the valid points
             xy[pending[ok]] = candidates[ok]
             valid[pending[ok]] = True
@@ -124,7 +135,8 @@ class UeDropper:
 
     def walk_points(self, current_xy: torch.Tensor, ref_centers: torch.Tensor, deviation_radius: float,
                     step_radius: float, max_rounds: int = 100, min_dist_from_site: float = None,
-                    radial_dir: torch.Tensor = None, tangential_radius: float = None) -> torch.Tensor:
+                    radial_dir: torch.Tensor = None, tangential_radius: float = None,
+                    keep_in_block: bool = False) -> torch.Tensor:
         """Take one bounded random-walk step per point using rejection sampling.
 
         Candidates must stay within the reference disk/ellipse, network footprint,
@@ -174,6 +186,10 @@ class UeDropper:
                     candidates[:, None, :] - site_loc[None, :, :], dim=-1
                 ).min(dim=-1).values
                 ok = ok & (nearest_dist >= min_dist_from_site)
+
+            # Members never leave their building block (indoor/outdoor cannot mix)
+            if keep_in_block:
+                ok = ok & self._same_block(candidates, current_xy[pending])
 
             # Update the valid points
             xy[pending[ok]] = candidates[ok]
@@ -253,7 +269,8 @@ class UeDropper:
 
     def hotspot_region_points(self, sector_idx: int, region_type: str, num_points: int,
                               deviation_radius: float, min_dist_from_site: float = None,
-                              max_rounds: int = 300, tangential_radius: float = None) -> torch.Tensor:
+                              max_rounds: int = 300, tangential_radius: float = None,
+                              want_indoor: bool = None, *, near_far_cutoffs: tuple) -> torch.Tensor:
         """Sample fresh reference points in one sector's selected hotspot region.
 
         Uniform oblique coordinates give uniform area density in the rhombus.
@@ -264,6 +281,12 @@ class UeDropper:
         :param region_type: "near", "mid", "far", or "near_mid".
         :param deviation_radius: radial clearance semi-axis [m].
         :param tangential_radius: perpendicular semi-axis [m]; defaults to deviation_radius.
+        :param want_indoor: if not None, also require the point's block label
+            (topology.block_label) to match this value.
+        :param near_far_cutoffs: (near_dist_m, far_dist_m). Clearance is enforced by distance
+            directly -- e.g. mid is only accepted within [near_dist_m + clearance, far_dist_m -
+            clearance] -- which is exact: any point within `deviation_radius` of a reference
+            point that satisfies this cannot cross the boundary, by the triangle inequality.
         """
         assert region_type in ("near", "mid", "far", "near_mid"), f"Unknown region_type: {region_type!r}"
         logger.function("hotspot_region_points start: sector=%d region=%s num_points=%d",
@@ -283,27 +306,20 @@ class UeDropper:
             beta = torch.rand(n, dtype=self.dtype, device=self.device, generator=self.generator)
             return bs_xy[None, :] + alpha[:, None] * e1[None, :] + beta[:, None] * e2[None, :]
 
-        num_clearance_samples = 8
-        clearance_angles = np.linspace(0.0, 2 * np.pi, num_clearance_samples, endpoint=False)
-
         def region_mask(xy_np, radial_clearance, tang_clearance):
             membership = topology.hotspot_region_membership(sector_idx, xy_np)
             ok = membership[region_type]
+            dist_to_site = np.linalg.norm(xy_np - bs_xy_np[None, :], axis=-1)
             if region_type in ("near", "near_mid"):
-                dist_to_site = np.linalg.norm(xy_np - bs_xy_np[None, :], axis=-1)
                 ok = ok & (dist_to_site >= min_dist_from_site + radial_clearance)
-            if radial_clearance > 0 or tang_clearance > 0:
-                # Orient each clearance ellipse along its site-to-candidate direction.
-                radial_vec = xy_np - bs_xy_np[None, :]
-                norm = np.linalg.norm(radial_vec, axis=-1, keepdims=True)
-                norm = np.where(norm < 1e-9, 1.0, norm)
-                radial_dir_np = radial_vec / norm
-                tangential_dir_np = np.stack([-radial_dir_np[:, 1], radial_dir_np[:, 0]], axis=-1)
-                for angle in clearance_angles:
-                    probe = (xy_np + radial_clearance * np.cos(angle) * radial_dir_np
-                            + tang_clearance * np.sin(angle) * tangential_dir_np)
-                    offset_membership = topology.hotspot_region_membership(sector_idx, probe)
-                    ok = ok & offset_membership[region_type]
+            near_cut, far_cut = near_far_cutoffs
+            clearance = max(radial_clearance, tang_clearance)
+            if region_type in ("near", "near_mid"):
+                ok = ok & (dist_to_site <= near_cut - clearance)
+            if region_type == "mid":
+                ok = ok & (dist_to_site >= near_cut + clearance) & (dist_to_site <= far_cut - clearance)
+            if region_type == "far":
+                ok = ok & (dist_to_site >= far_cut + clearance)
             return ok
 
         xy = torch.zeros(num_points, 2, dtype=self.dtype, device=self.device)
@@ -325,6 +341,8 @@ class UeDropper:
                               sector_idx, region_type, round_idx, deviation_radius, tangential_radius)
                 relaxed_logged = True
             ok_np = region_mask(candidates_np, radial_clearance, tang_clearance)
+            if want_indoor is not None:
+                ok_np = ok_np & (topology.block_label(candidates_np) == want_indoor)
             ok = torch.as_tensor(ok_np, dtype=torch.bool, device=self.device)
             ok = ok & topology.is_within_coverage(candidates)
 
@@ -333,14 +351,39 @@ class UeDropper:
 
         logger.debug("hotspot_region_points: sector=%d region=%s rounds_used=%d valid=%d/%d",
                     sector_idx, region_type, round_idx + 1, int(valid.sum()), valid.numel())
+
+        # The region itself may genuinely contain zero cells of the requested indoor/
+        # outdoor label (small region, minority label) -- not the same failure as the
+        # region being too narrow for ANY point. Drop the indoor/outdoor requirement as
+        # a last resort, loudly, rather than crashing the whole simulation over it.
+        if want_indoor is not None and not valid.all():
+            logger.warning("hotspot_region_points: sector=%d region=%s could not satisfy "
+                          "want_indoor=%s for %d/%d point(s) after %d rounds -- this region may "
+                          "contain no cells of that label. Dropping the indoor/outdoor requirement "
+                          "for just those point(s).", sector_idx, region_type, want_indoor,
+                          int((~valid).sum()), valid.numel(), max_rounds)
+            for round_idx in range(max_rounds):
+                if valid.all():
+                    break
+                pending = (~valid).nonzero(as_tuple=True)[0]
+                candidates = draw_world(pending.shape[0])
+                candidates_np = candidates.detach().cpu().numpy()
+                ok_np = region_mask(candidates_np, 0.0, 0.0)
+                ok = torch.as_tensor(ok_np, dtype=torch.bool, device=self.device)
+                ok = ok & topology.is_within_coverage(candidates)
+                xy[pending[ok]] = candidates[ok]
+                valid[pending[ok]] = True
+
         if not valid.all():
+            indoor_note = "" if want_indoor is None else f" AND want_indoor={want_indoor}"
             raise RuntimeError(
                 f"hotspot_region_points: could not sample {int((~valid).sum())}/{num_points} valid "
-                f"points for sector={sector_idx} region={region_type!r} after {max_rounds} rounds, "
-                "even without the deviation_radius clearance margin -- this hotspot region is "
+                f"points for sector={sector_idx} region={region_type!r}{indoor_note} after {max_rounds} "
+                "rounds, even without the deviation_radius clearance margin -- this hotspot region is "
                 "likely too narrow for this sector's real geometry given the current fine-grid "
-                "resolution. Enlarge the region (coarser grid) or shrink deviation_radius rather "
-                "than silently using an invalid point."
+                "resolution (or too few indoor/outdoor LUT cells of the needed label fall inside it). "
+                "Enlarge the region (coarser grid) or shrink deviation_radius rather than silently "
+                "using an invalid point."
             )
         logger.function("hotspot_region_points end")
         return xy
@@ -420,7 +463,7 @@ class UeDropper:
 
         # Generate valid UE locations
         xy = self.valid_points(center_per_member, deviation_radius, min_dist_from_site=self.topology.min_bs_ut_dist,
-                               radial_dir=radial_dir, tangential_radius=tangential_radius)
+                               radial_dir=radial_dir, tangential_radius=tangential_radius, keep_in_block=True)
         z = torch.full((xy.shape[0], 1), float(ut_height), dtype=self.dtype, device=self.device)
 
         # Update UE locations

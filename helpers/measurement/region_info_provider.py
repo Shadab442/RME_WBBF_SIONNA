@@ -2,7 +2,7 @@
 plus the network coverage reward (a separate, region-independent concern).
 
 RegionInfoProvider is the single accumulate()/compute() class for all granularities:
-near/mid/far (3 regions), polar bins (radial x azimuthal), or individual tiles (the
+near/mid/far (3 regions) or individual tiles (the
 finest granularity -- one region per fine-grid cell). The map itself is built once,
 at construction, by one of the build_*_map() functions below; the provider doesn't
 care which. A "neighbor" aggregate for a coarser state is just another instance
@@ -12,10 +12,10 @@ no separate neighbor-specific code path.
 CoverageRewardTracker is independent of any region map or anchor status: it counts
 every geographically resolved UE and returns the network coverage ratio as reward.
 
-classify_non_anchor_regions() infers a non-anchor UE's near/far region from an
-idealized radio map (per-sector RSRP/SINR profiles built from ground truth) when
-algorithms.drl.non_anchor_region_handling == "radio_map" -- its output feeds
-RegionInfoProvider.accumulate() as region_idx_override.
+bayesian_region_weights() gives each UE a soft near/mid/far weight vector when
+algorithms.drl.non_anchor_region_handling == "radio_map": anchors get an indicator
+on their known region, non-anchors a posterior from a per-sector ground-truth radio
+map. RegionInfoProvider.accumulate() takes those weights directly.
 
 Call accumulate() then compute() for each measurement; compute() resets counters.
 """
@@ -42,8 +42,7 @@ def build_near_mid_far_map(near_mask: np.ndarray, mid_mask: np.ndarray) -> tuple
 def build_single_region_map(num_grid_cells: int) -> tuple:
     """Trivial one-region map: every resolved UE counts, regardless of location.
 
-    Used as the polar state's neighbor aggregate, matching its existing fallback
-    for partitions without a literal far bin (no per-region filtering at all).
+    Used for the sector-wide measurement_only accumulation.
     """
     return np.zeros(num_grid_cells, dtype=int), ("all",)
 
@@ -93,12 +92,14 @@ class RegionInfoProvider:
         self.num_regions = len(self.region_names)
 
         self.visit_count = np.zeros((num_bs, self.num_regions))
-        # Raw SINR samples, pooled per (sector, region) until compute() reduces them.
+        # SINR samples and their weights, pooled per (sector, region) until compute() reduces them.
         self._sinr_values = [[[] for _ in range(self.num_regions)] for _ in range(num_bs)]
+        self._sinr_weights = [[[] for _ in range(self.num_regions)] for _ in range(num_bs)]
 
     def accumulate(self, sector_idx_geo: np.ndarray, cell_idx: np.ndarray, sinr_db: np.ndarray,
-                  inclusion_mask: np.ndarray = None, region_idx_override: np.ndarray = None) -> None:
-        """Count each included UE once in its region and pool its SINR sample.
+                  inclusion_mask: np.ndarray = None, region_idx_override: np.ndarray = None,
+                  weights: np.ndarray = None) -> None:
+        """Add each included UE to its region with its weight and pool its SINR sample.
 
         :param sector_idx_geo: [num_ue] geographic sector indices; -1 is excluded.
         :param cell_idx: [num_ue] flat indices within geographic sector grids.
@@ -106,6 +107,8 @@ class RegionInfoProvider:
         :param inclusion_mask: optional [num_ue] bool; False excludes the UE.
         :param region_idx_override: optional [num_ue] region indices replacing
             cell-derived labels for included UEs.
+        :param weights: optional [num_ue] non-negative weights (default 1 per UE).
+            Zero-weight UEs are skipped.
         """
         resolved = sector_idx_geo >= 0
         if inclusion_mask is not None:
@@ -114,19 +117,23 @@ class RegionInfoProvider:
         sinr = sinr_db[resolved]
         reg = self.cell_to_region[sec, cell_idx[resolved]] if region_idx_override is None \
             else region_idx_override[resolved]
+        w = np.ones(sec.shape[0]) if weights is None else weights[resolved]
 
-        valid = reg >= 0
-        sec, reg, sinr = sec[valid], reg[valid], sinr[valid]
-        np.add.at(self.visit_count, (sec, reg), 1.0)
+        valid = (reg >= 0) & (w > 0)
+        sec, reg, sinr, w = sec[valid], reg[valid], sinr[valid], w[valid]
+        np.add.at(self.visit_count, (sec, reg), w)
         if sec.size > 0:
             pairs, inverse = np.unique(np.stack([sec, reg], axis=1), axis=0, return_inverse=True)
             for k, (s, r) in enumerate(pairs):
-                self._sinr_values[s][r].extend(sinr[inverse == k].tolist())
+                sel = inverse == k
+                self._sinr_values[s][r].extend(sinr[sel].tolist())
+                self._sinr_weights[s][r].extend(w[sel].tolist())
 
     def compute(self) -> tuple:
         """Return per-region occupancy and SINR p25/p50/p75, then reset counters.
 
-        Occupancy is a raw UE count; empty regions report zero SINR.
+        Occupancy is the sum of UE weights (a raw count for hard assignments); empty
+        regions report zero SINR.
 
         :output: (occupancy, sinr_p25, sinr_p50, sinr_p75), each [num_bs, num_regions].
         """
@@ -140,10 +147,27 @@ class RegionInfoProvider:
             for r in range(self.num_regions):
                 vals = self._sinr_values[s][r]
                 if vals:
-                    sinr_p25[s, r], sinr_p50[s, r], sinr_p75[s, r] = np.percentile(vals, [25, 50, 75])
+                    sinr_p25[s, r], sinr_p50[s, r], sinr_p75[s, r] = _weighted_percentiles(
+                        vals, self._sinr_weights[s][r], [25, 50, 75])
         self._sinr_values = [[[] for _ in range(self.num_regions)] for _ in range(self.num_bs)]
+        self._sinr_weights = [[[] for _ in range(self.num_regions)] for _ in range(self.num_bs)]
 
         return occupancy, sinr_p25, sinr_p50, sinr_p75
+
+
+def _weighted_percentiles(values, weights, percentiles) -> np.ndarray:
+    """Weighted percentiles of values (midpoint plotting positions).
+
+    Equal weights fall back to np.percentile, so hard assignments keep their
+    existing linear-interpolation values.
+    """
+    values, weights = np.asarray(values, dtype=float), np.asarray(weights, dtype=float)
+    if np.all(weights == weights[0]):
+        return np.percentile(values, percentiles)
+    order = np.argsort(values)
+    values, weights = values[order], weights[order]
+    cum = (np.cumsum(weights) - 0.5 * weights) / weights.sum()
+    return np.interp(np.asarray(percentiles, dtype=float) / 100.0, cum, values)
 
 
 class CoverageRewardTracker:
@@ -177,6 +201,69 @@ class CoverageRewardTracker:
         self.sector_visit_count[:] = 0.0
         self.sector_covered_count[:] = 0.0
         return reward
+
+
+def bayesian_region_weights(sector_idx: np.ndarray, rsrp_db: np.ndarray, sinr_db: np.ndarray,
+                            location_reporting_mask: np.ndarray, region_idx_true: np.ndarray,
+                            gt_rsrp_db: np.ndarray, gt_sinr_db: np.ndarray, gt_region_idx: np.ndarray,
+                            num_regions: int, bandwidth_db: float) -> np.ndarray:
+    """Soft near/mid/far weight per UE from a per-sector ground-truth radio map.
+
+    Anchors: indicator weight 1 on their known region. Non-anchors: posterior
+    q[u, r] proportional to prior(r) * p(x_u | r), with a uniform prior and p(x | r)
+    a 2-D Gaussian kernel density over the (RSRP, SINR) of the ground-truth virtual
+    UEs of region r in the UE's sector. Each region's density is normalized by its
+    cell count, so larger regions do not win by size alone.
+
+    :param sector_idx: [num_ue] sector per UE; -1 excluded (weight row stays zero).
+    :param rsrp_db, sinr_db: [num_ue] measured RSRP [dBm] and SINR [dB].
+    :param location_reporting_mask: [num_ue] True for anchors.
+    :param region_idx_true: [num_ue] known region of each UE (used for anchors); -1 excluded.
+    :param gt_rsrp_db, gt_sinr_db: [num_bs, num_cells] ground-truth values at the current tilts.
+    :param gt_region_idx: [num_bs, num_cells] region per virtual cell; -1 excluded.
+    :param num_regions: region count.
+    :param bandwidth_db: KDE bandwidth H [dB], applied to both RSRP and SINR.
+    :output: [num_ue, num_regions] weights. Each resolved UE's row sums to 1
+        (zero for excluded UEs and anchors with no known region).
+    """
+    num_ue = sector_idx.shape[0]
+    weights = np.zeros((num_ue, num_regions))
+
+    anchor = location_reporting_mask & (sector_idx >= 0) & (region_idx_true >= 0)
+    anchor_ids = np.where(anchor)[0]
+    weights[anchor_ids, region_idx_true[anchor_ids]] = 1.0
+
+    for s in range(gt_region_idx.shape[0]):
+        non_anchor_ids = np.where((sector_idx == s) & ~location_reporting_mask)[0]
+        if non_anchor_ids.size == 0:
+            continue
+        cells = gt_region_idx[s] >= 0
+        cell_rsrp, cell_sinr, cell_region = gt_rsrp_db[s, cells], gt_sinr_db[s, cells], gt_region_idx[s, cells]
+
+        # Log of the unnormalized Gaussian kernel, [num_non_anchor, num_cells].
+        d_rsrp = (rsrp_db[non_anchor_ids, None] - cell_rsrp[None, :]) / bandwidth_db
+        d_sinr = (sinr_db[non_anchor_ids, None] - cell_sinr[None, :]) / bandwidth_db
+        log_kernel = -0.5 * (d_rsrp ** 2 + d_sinr ** 2)
+
+        # Per-region log density: log-sum-exp over the region's cells, minus log(cell count).
+        log_density = np.full((non_anchor_ids.size, num_regions), -np.inf)
+        for r in range(num_regions):
+            in_region = cell_region == r
+            if not in_region.any():
+                continue
+            lk = log_kernel[:, in_region]
+            m = lk.max(axis=1, keepdims=True)
+            log_density[:, r] = (m[:, 0] + np.log(np.exp(lk - m).sum(axis=1))) - np.log(in_region.sum())
+
+        # Uniform prior, so the posterior is the normalized density. A UE with no support
+        # in any populated region falls back to uniform over the populated regions.
+        row_max = log_density.max(axis=1, keepdims=True)
+        dead = ~np.isfinite(row_max[:, 0])
+        log_density[dead] = np.where(np.isfinite(log_density[dead]), 0.0, -np.inf)
+        row_max = log_density.max(axis=1, keepdims=True)
+        posterior = np.exp(log_density - row_max)
+        weights[non_anchor_ids] = posterior / posterior.sum(axis=1, keepdims=True)
+    return weights
 
 
 def classify_non_anchor_regions(sector_idx: np.ndarray, cell_idx: np.ndarray, rsrp_db: np.ndarray,

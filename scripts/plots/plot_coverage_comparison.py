@@ -36,15 +36,20 @@ RESULTS_ROOT = os.path.join(os.path.dirname(__file__), "..", "..", "results")
 
 
 def moving_average(x, window):
-    """Centered moving average, edge-padded so the output stays the same
-    length as the input rather than biasing smoothed edges toward zero."""
+    """Centered moving average. Near either edge the window shrinks to
+    whatever data is actually available instead of padding with a repeated
+    edge value -- edge-padding let a single outlier interval at the very
+    start/end dominate up to half the window, showing up as a false
+    up/down-turn in the plotted tail that isn't in the underlying data."""
     if window <= 1:
         return x
+    n = len(x)
     pad_before = window // 2
     pad_after = window - 1 - pad_before
-    padded = np.pad(x, (pad_before, pad_after), mode="edge")
-    kernel = np.ones(window) / window
-    return np.convolve(padded, kernel, mode="valid")
+    cumsum = np.concatenate(([0.0], np.cumsum(x)))
+    lo = np.clip(np.arange(n) - pad_before, 0, n)
+    hi = np.clip(np.arange(n) + pad_after + 1, 0, n)
+    return (cumsum[hi] - cumsum[lo]) / (hi - lo)
 
 
 def run_spec(spec_path: str) -> None:

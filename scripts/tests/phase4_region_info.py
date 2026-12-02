@@ -1,17 +1,17 @@
 """Verification: helpers/region_info_provider.py -- RegionInfoProvider (any
-granularity), CoverageRewardTracker, and classify_non_anchor_regions (the
+granularity), CoverageRewardTracker, and bayesian_region_weights (the
 radio-map inference step for non-anchor UEs).
 
 Run: python scripts/tests/phase4_region_info.py
 
 Saves to results/tests/phase4_region_info/:
-  region_maps.png             -- near/mid/far, tile, and polar partitions
+  region_maps.png             -- near/mid/far and tile partitions
                                   for sector 0, side by side.
   anchor_sampling_accuracy.png -- RegionInfoProvider's anchor-gated occupancy
                                   estimate vs. ground truth under 3 real
                                   anchor-sparsity stress conditions (uniform
                                   minimal, crowded-region blackout, heavy indoor).
-  radio_map_accuracy.png      -- classify_non_anchor_regions overall and
+  radio_map_accuracy.png      -- bayesian_region_weights overall and
                                   per-sector accuracy.
 The synthetic correctness checks (RegionInfoProvider, CoverageRewardTracker)
 print PASS/FAIL, no plot.
@@ -28,8 +28,8 @@ import matplotlib.pyplot as plt
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from helpers.utils import load_config
 from helpers.simulation_engine import SimulationEngine
-from helpers.region_info_provider import (
-    RegionInfoProvider, CoverageRewardTracker, classify_non_anchor_regions,
+from helpers.measurement.region_info_provider import (
+    RegionInfoProvider, CoverageRewardTracker, bayesian_region_weights,
     build_near_mid_far_map, build_tile_map,
 )
 
@@ -50,14 +50,12 @@ def check(name: str, got, expected, tol: float = 1e-6) -> bool:
 def plot_region_maps(engine: SimulationEngine) -> None:
     near_mid_far_map, nmf_names = build_near_mid_far_map(engine._hotspot_near_mask, engine._hotspot_mid_mask)
     tile_map, tile_names = build_tile_map(engine.topology, engine.grid_points, engine.num_bs)
-    polar_map, polar_names = engine._calibrate_polar_lut(5)
 
     xy = engine.grid_points[0]
-    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+    fig, axes = plt.subplots(1, 2, figsize=(10, 5))
     for ax, (title, region_idx, names) in zip(axes, [
         ("near/mid/far", near_mid_far_map, nmf_names),
         ("tile (fine-grid)", tile_map[0], tile_names),
-        ("polar (radial x azimuthal)", polar_map, polar_names),
     ]):
         valid = region_idx >= 0
         sc = ax.scatter(xy[valid, 0], xy[valid, 1], c=region_idx[valid], cmap="tab20", s=8)
@@ -253,11 +251,15 @@ def check_radio_map_accuracy(num_intervals: int = 12) -> None:
         power_w = engine.kpi_manager.resolve_power_at_tilt(state, np.full(engine.num_bs, 9.0))[0]
         kpis = engine.kpi_manager.compute_ue_kpis(power_w[None, :, :])
         rsrp_db, sinr_db = kpis["rsrp_dbm"][0], kpis["sinr_db"][0]
+        gt_rsrp_db, gt_sinr_db = engine.radio_map.evaluate(np.full(engine.num_bs, 9.0))
 
+        # Geographic-cell truth, like the engine's own region_idx_true for geographic mode.
         true_region = engine.region_info.cell_to_region[0][np.clip(cell_idx, 0, engine.num_grid_cells - 1)]
-        guess = classify_non_anchor_regions(
-            sector_idx, cell_idx, rsrp_db, sinr_db, engine.location_reporting_mask,
-            engine.region_info.cell_to_region[0], engine.region_info.region_names, engine.num_bs)
+        weights = bayesian_region_weights(
+            sector_idx, rsrp_db, sinr_db, engine.location_reporting_mask, true_region,
+            gt_rsrp_db, gt_sinr_db, engine.region_info.cell_to_region, engine.region_info.num_regions,
+            engine.radio_map_kde_bandwidth_rsrp_db)
+        guess = weights.argmax(axis=1)
 
         non_anchor = ~engine.location_reporting_mask
         resolved = (sector_idx >= 0) & non_anchor

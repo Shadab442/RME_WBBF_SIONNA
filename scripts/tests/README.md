@@ -16,7 +16,7 @@ new version checked in.
 
 ## Phase 1 -- Network geometry
 
-`phase1_topology.py` -- `helpers/cellular_topology.py`. Hex grid, sector
+`phase1_topology.py` -- `helpers/topology/cellular_topology.py`. Hex grid, sector
 boundaries, rhombus grid, adjacency. No randomness; this is the fixed
 geometry every later phase builds on.
 
@@ -31,7 +31,7 @@ rotates with tilt.
 ![element pattern](../../results/tests/phase2_antenna_pattern/element_pattern.png)
 ![tilt effect](../../results/tests/phase2_tilt_effect/tilt_effect.png)
 
-`phase2_tilt_sensitivity.py` -- `helpers/kpi_manager.py`, `helpers/
+`phase2_tilt_sensitivity.py` -- `helpers/measurement/kpi_manager.py`, `helpers/
 channel_state.py`'s `LargeScaleChannel`. Four things:
 
 - Flip-rate sensitivity: which grid locations' coverage outcome actually
@@ -59,8 +59,8 @@ channel_state.py`'s `LargeScaleChannel`. Four things:
 
 ## Phase 3 -- UE population, mobility, and LOS response
 
-`phase3_ue_mobility.py` -- `helpers/ue_drop.py`, `helpers/mobility.py`,
-`helpers/channel_state.py`'s `LosStatePersistence`. Builds on Phase 1's
+`phase3_ue_mobility.py` -- `helpers/topology/ue_drop.py`, `helpers/topology/mobility.py`,
+`helpers/channel/channel_state.py`'s `LosStatePersistence`. Builds on Phase 1's
 geometry.
 
 UE placement density/footprint and indoor/outdoor split:
@@ -78,7 +78,7 @@ side by side with persistence off, where it flip-flops every interval instead:
 
 ## Phase 4 -- Measurement aggregation, state accuracy, and reward
 
-`phase4_region_info.py` -- `helpers/region_info_provider.py`. Builds on
+`phase4_region_info.py` -- `helpers/measurement/region_info_provider.py`. Builds on
 Phases 2 and 3 (real KPIs at real UE positions).
 
 The three region-map granularities (near/mid/far, tile, polar) side by side
@@ -135,6 +135,6 @@ that already covers it well.
 ## Unrelated to the phase story
 
 `test_cartpole_wesn_dqn.py` -- a CartPole-v1 sanity check for the DQN/WESN
-machinery itself (`drl/dqn.py`, `algorithm/gradient_based_wesn.py`),
+machinery itself (`drl/dqn.py`, `algorithm/wesn.py`),
 deliberately independent of the tilt-control pipeline. Lives here for
 convenience, not part of the five phases above.

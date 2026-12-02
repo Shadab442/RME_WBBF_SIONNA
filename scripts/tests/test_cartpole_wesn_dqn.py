@@ -1,5 +1,5 @@
 """CartPole-v1 sanity check for our OWN DQN machinery (drl/dqn.py,
-algorithm/gradient_based_wesn.py, drl/replay_buffer.py's ReplayBuffer) -- a standard, well-
+algorithm/wesn.py, drl/replay_buffer.py's ReplayBuffer) -- a standard, well-
 understood RL benchmark, completely independent of the real tilt-control
 pipeline's top_k_neighbor state/reward design.
 
@@ -30,6 +30,17 @@ ALGORITHM_SEED = 1
 SOLVED_REWARD = 195.0  # classic CartPole "solved" bar, mean over the last 100 episodes
 MOVING_AVERAGE_WINDOW = 20
 
+# Fixed per-feature normalization (not learned, mirroring drl/interface.py's fixed
+# SINR/occupancy/tilt scheme): CartPole-v1's own termination bounds for
+# position/angle (x_threshold=2.4 m, theta_threshold=12 deg=0.2095 rad), and
+# reasonable fixed scales for the two technically-unbounded velocity terms.
+OBS_SCALE = np.array([2.4, 3.0, 0.2095, 3.5], dtype=np.float32)
+
+
+def normalize_obs(obs):
+    return np.clip(obs / OBS_SCALE, -1.0, 1.0)
+
+
 OUT_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "results", "cartpole_dqn_sanity", MODEL)
 
 
@@ -42,11 +53,10 @@ def main():
     dqn_kwargs = dict(
         model=MODEL,
         hidden_sizes=(64,),
-        sequence_length=16,
-        wesn=dict(units=512, connectivity=0.5, spectral_radius=0.8, leaky=1.0, win_len=16,
-                 mlp_hidden_sizes=[64], mlp_position="early"),
+        wesn=dict(units=512, connectivity=0.5, spectral_radius=0.8, leaky=1.0, win_len=16),
         learning_rate=2.5e-4,
         gamma=0.95,
+        episodic=True,  # CartPole has real terminal states, unlike tilt control.
         batch_size=32,
         replay_capacity=20_000,
         train_steps_per_interval=10,
@@ -65,7 +75,7 @@ def main():
     episode_rewards = []
     for episode in range(NUM_EPISODES):
         obs, _ = env.reset(seed=ALGORITHM_SEED + episode)
-        obs = np.asarray(obs, dtype=np.float32)[None, :]
+        obs = normalize_obs(np.asarray(obs, dtype=np.float32))[None, :]
         done = False
         total_reward = 0.0
         losses_before = len(policy.step_losses)
@@ -73,7 +83,7 @@ def main():
         while not done:
             action = policy.act(obs, training=True)
             next_obs, reward, terminated, truncated, _ = env.step(int(action[0]))
-            next_obs = np.asarray(next_obs, dtype=np.float32)[None, :]
+            next_obs = normalize_obs(np.asarray(next_obs, dtype=np.float32))[None, :]
             # terminal=terminated (not truncated): a time-limit cutoff isn't
             # a real terminal state, so bootstrapping should still happen.
             policy.observe(obs, action, np.array([reward]), next_obs, terminal=terminated)
@@ -81,6 +91,7 @@ def main():
             total_reward += reward
             done = terminated or truncated
 
+        policy.end_episode()
         episode_rewards.append(total_reward)
         loss = float(np.mean(policy.step_losses[losses_before:])) if len(policy.step_losses) > losses_before else np.nan
         plot.update(episode, np.array([total_reward]), loss)

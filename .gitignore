@@ -9,25 +9,31 @@ __pycache__/
 
 results/*
 !results/tests/
-!results/rsrp-75_tx49_coverage_vs_time.png
 !results/rsrp-95_tx30_coverage_vs_time.png
+!results/backbone_comparison_coverage_vs_time.png
+!results/ablation_sync_coverage_vs_time.png
+!results/ablation_mlp256_coverage_vs_time.png
+!results/ablation_global_reward_coverage_vs_time.png
+!results/ablation_no_occupancy_coverage_vs_time.png
+!results/ablation_cell50m_coverage_vs_time.png
 
 results/tests/*
-!results/tests/phase1_topology/
-!results/tests/phase2_antenna_pattern/
-!results/tests/phase2_tilt_effect/
-!results/tests/phase2_tilt_sensitivity/
+!results/tests/phase1_topology_antenna_pattern_tilt/
+!results/tests/phase2_radio_environment/
 !results/tests/phase3_ue_mobility/
 !results/tests/phase4_region_info/
 
 results/tests/*/*
-!results/tests/phase1_topology/hex_topology.png
-!results/tests/phase2_antenna_pattern/element_pattern.png
-!results/tests/phase2_tilt_effect/tilt_effect.png
-!results/tests/phase2_tilt_sensitivity/flip_rate_summary.png
-!results/tests/phase2_tilt_sensitivity/rsrp_sinr_vs_distance_tilt.png
-!results/tests/phase2_tilt_sensitivity/own_tilt_by_region.png
-!results/tests/phase2_tilt_sensitivity/neighbor_tilt_factorial.png
+!results/tests/phase1_topology_antenna_pattern_tilt/hex_topology.png
+!results/tests/phase1_topology_antenna_pattern_tilt/element_pattern.png
+!results/tests/phase1_topology_antenna_pattern_tilt/tilt_effect.png
+!results/tests/phase2_radio_environment/rsrp_sinr_vs_distance_tilt.png
+!results/tests/phase2_radio_environment/region_determination.png
+!results/tests/phase2_radio_environment/own_tilt_by_region.png
+!results/tests/phase2_radio_environment/rsrp_heatmap.png
+!results/tests/phase2_radio_environment/sinr_heatmap.png
+!results/tests/phase2_radio_environment/coverage_heatmap.png
+!results/tests/phase2_radio_environment/neighbor_tilt_factorial.png
 !results/tests/phase3_ue_mobility/ue_placement.png
 !results/tests/phase3_ue_mobility/cluster_hold_jump.png
 !results/tests/phase3_ue_mobility/los_persistence.png

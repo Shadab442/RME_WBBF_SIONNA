@@ -59,7 +59,7 @@ land in the same subfolder regardless of which CLI flags were passed).
 ## System Model
 
 The network is a hexagonal macro layout with N rings of sites, three sectors per site
-(`helpers/cellular_topology.py`, class `CellularTopology`). Each sector transmits through
+(`helpers/topology/cellular_topology.py`, class `CellularTopology`). Each sector transmits through
 a single logical antenna port — a broadcast-like common beam that every UE in range
 measures identically, not a per-UE precoded beam. The port is a uniform linear array of
 M elements whose element weights realize electrical downtilt (3GPP TR 38.901, clause
@@ -77,7 +77,7 @@ controller) — all outdoor UEs by default, with indoor UEs never anchors under 
 committed config (`topology.outdoor_gnss_prob`/`indoor_gnss_prob`). Non-anchor UEs are
 either excluded from region-based state features entirely, or their region is inferred
 from an idealized radio map built from simulator ground truth
-(`algorithms.drl.non_anchor_region_handling`, `helpers/region_info_provider.py`'s
+(`algorithms.drl.non_anchor_region_handling`, `helpers/measurement/region_info_provider.py`'s
 `classify_non_anchor_regions`).
 
 The simulation runs on two nested timescales: mobility and the channel are redrawn every
@@ -128,13 +128,13 @@ overrides, and passes the whole nested dictionary into `SimulationEngine`.
 
 ## Tilt Control Algorithms
 
-**Adaptive Legacy** (`helpers/tilt_controller.py`, `AdaptiveLegacyTiltController`) — a
+**Adaptive Legacy** (`helpers/control/tilt_controller.py`, `AdaptiveLegacyTiltController`) — a
 reactive, rule-based per-sector controller that steps the downtilt up or down each
 interval based on two pooled metrics, overshoot and edge coverage, against fixed
 thresholds. A sector with no data this interval (e.g. a boundary sector with no real
 geographic neighbor) holds its current tilt rather than resetting.
 
-**DRL** (`helpers/tilt_controller.py`'s `RLTiltController`, policy in `drl/`) — an
+**DRL** (`helpers/control/tilt_controller.py`'s `RLTiltController`, policy in `drl/`) — an
 independent policy per sector, trained online across intervals:
 - **DQN** (`drl/dqn.py`, default) or **PPO** (`drl/ppo.py`, continuous action
   floor-quantized to the downtilt sweep) — `algorithms.drl.policy_name`.
@@ -192,21 +192,24 @@ The last arrow is the closed loop: a controller's tilt decision does not reach t
 model directly — it becomes an input to KPI Manager's *next* interval of pooling, which is
 where Electrical Downtilt is actually updated.
 
-**Cellular Topology** (`helpers/cellular_topology.py`, `CellularTopology`) — builds the
+**Cellular Topology** (`helpers/topology/cellular_topology.py`, `CellularTopology`) — builds the
 hexagonal site/sector grid once; every other block reads its geometry from this.
+Indoor/outdoor labels come from sector blocks: each sector is cut into near/mid/far bands and each band into
+equal-angle slices (`topology.sector_blocks`); every block is entirely indoor or entirely outdoor, with a fixed
+outdoor quota per band in every sector.
 
 ![Hex topology](results/tests/phase1_topology/hex_topology.png)
 
-**UE Drop** (`helpers/ue_drop.py`) — samples cluster and member UE positions, including
+**UE Drop** (`helpers/topology/ue_drop.py`) — samples cluster and member UE positions, including
 the elliptical (radial/tangential) scatter around each cluster's reference point.
 
-**Mobility** (`helpers/mobility.py`, `HotspotDemandMobility`) — owns each cluster's
+**Mobility** (`helpers/topology/mobility.py`, `HotspotDemandMobility`) — owns each cluster's
 current reference point and member positions, redistributing clusters across
 near/mid/far demand regions on a hold/jump cadence.
 
 ![UE placement by region](results/tests/phase3_ue_mobility/ue_placement.png)
 
-**Channel State** (`helpers/channel_state.py`) — `LargeScaleChannel` draws a fresh
+**Channel State** (`helpers/channel/channel_state.py`) — `LargeScaleChannel` draws a fresh
 pathloss and shadow-fading state every measurement interval (large-scale only; no
 fast/frequency-selective fading); `LosStatePersistence` optionally holds each UE's
 LOS/NLOS state fixed while its cluster isn't jumping, avoiding an unrealistic
@@ -214,7 +217,7 @@ per-interval LOS flip-flop (`channel.los_state_persistence_enabled`).
 
 ![LOS state holding through holds, flip-flopping without persistence](results/tests/phase3_ue_mobility/los_persistence.png)
 
-**Electrical Downtilt** (`helpers/electrical_downtilt.py`, `ElectricalDowntilt`) — one
+**Electrical Downtilt** (`helpers/antenna/electrical_downtilt.py`, `ElectricalDowntilt`) — one
 instance per sector; holds its current downtilt and exposes the array's gain pattern at
 that tilt.
 
@@ -225,7 +228,7 @@ that tilt.
 </tr>
 </table>
 
-**KPI Manager** (`helpers/kpi_manager.py`, `KpiManager`) — combines a channel state and
+**KPI Manager** (`helpers/measurement/kpi_manager.py`, `KpiManager`) — combines a channel state and
 the sectors' current gain patterns into per-UE received power, then SINR, RSRP, coverage,
 and overshoot. It is the only block that ever changes a sector's tilt — momentarily,
 while sweeping candidate tilts or scoring a controller's chosen one. This is the chain
@@ -240,7 +243,7 @@ learn.
 </tr>
 </table>
 
-**Region Info Provider** (`helpers/region_info_provider.py`) — `RegionInfoProvider`
+**Region Info Provider** (`helpers/measurement/region_info_provider.py`) — `RegionInfoProvider`
 accumulates per-UE measurements into occupancy and SINR percentiles at whatever
 granularity the active state type needs (near/mid/far, fine-grid tile, or polar
 radial x azimuthal — all three built from the same generic accumulate/compute class, just
@@ -258,7 +261,7 @@ non-anchor UEs can still be placed in the right region from their measurements a
 </tr>
 </table>
 
-**Tilt Control Algorithm** (`helpers/tilt_controller.py`, `drl/`) — described above. Once
+**Tilt Control Algorithm** (`helpers/control/tilt_controller.py`, `drl/`) — described above. Once
 per interval, it reads Region Info Provider's pooled state and reward and produces its
 next downtilt decision.
 

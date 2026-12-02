@@ -2,6 +2,7 @@
 import math
 
 import numpy as np
+
 import torch
 
 from sionna.phy import PI
@@ -119,11 +120,14 @@ class CellularTopology:
             logger.info("CellularTopology: truncated to num_sites=%d (num_bs=%d); "
                        "mirror_bs_loc overridden to a no-op (nothing to wrap around to)", num_sites, num_bs)
 
-        # Sector adjacency -- needed by KpiManager for overshoot/per-neighbor
-        # KPIs, computed here since it's pure site/sector geometry.
+        # Neighboring sector IDs
         bs_xy = self.bs_loc[0, :, :2].detach().cpu().numpy()
         boresight_rad = self.bs_orientations[0, :, 0].detach().cpu().numpy()
         self.sector_adjacency = self._compute_sector_adjacency(bs_xy, boresight_rad, self.isd)
+        # Adjacency over all four rhombus sides: the outer sides above plus the two inner sides shared
+        # with the other sectors of the same site. Every sector has at least two neighbors.
+        same_site = np.linalg.norm(bs_xy[:, None, :] - bs_xy[None, :, :], axis=-1) < 1e-6
+        self.sector_adjacency_all_sides = self.sector_adjacency | (same_site & ~np.eye(num_bs, dtype=bool))
         neighbor_lists = [np.where(row)[0] for row in self.sector_adjacency]
         self.max_neighbors = max((len(nl) for nl in neighbor_lists), default=0)
         self.neighbor_ids = np.full((num_bs, self.max_neighbors), -1, dtype=int)
@@ -132,6 +136,10 @@ class CellularTopology:
 
         logger.info("CellularTopology constructed: num_cells=%d num_bs=%d isd=%.1f max_neighbors=%d",
                    self.num_cells, self.num_bs, self.isd, self.max_neighbors)
+
+    # ==========================================================================
+    # Network layout and adjacency
+    # ==========================================================================
 
     @staticmethod
     def _compute_sector_adjacency(bs_xy: np.ndarray, boresight_rad: np.ndarray, isd: float) -> np.ndarray:
@@ -236,6 +244,10 @@ class CellularTopology:
         logger.function("mirror_bs_loc end")
         return result
 
+    # ==========================================================================
+    # Sector rhombus grid
+    # ==========================================================================
+
     def build_sector_rhombus_grid(self, cell_size: float) -> tuple:
         """Build per-sector rhombus grids and cache their oblique basis vectors.
 
@@ -336,18 +348,27 @@ class CellularTopology:
         beta = (e1[0] * d[:, 1] - e1[1] * d[:, 0]) / cross
         return alpha, beta
 
-    def set_hotspot_region_lut(self, near_mask: np.ndarray, mid_mask: np.ndarray) -> None:
-        """Install calibrated near/mid masks before querying region membership.
+    # ==========================================================================
+    # Hotspot regions (near / mid / far)
+    # ==========================================================================
 
-        :param near_mask, mid_mask: mutually exclusive [n, n] bool arrays, where n
-            comes from build_sector_rhombus_grid(); cells in neither mask are far.
+    def set_hotspot_region_lut(self, near_mask: np.ndarray, mid_mask: np.ndarray,
+                               far_mask: np.ndarray) -> None:
+        """Install calibrated near/mid/far masks before querying region membership.
+
+        :param near_mask, mid_mask, far_mask: mutually exclusive [n, n] bool arrays,
+            where n comes from build_sector_rhombus_grid(); cells in none of the
+            three (e.g. within min_bs_ut_dist of the site) belong to no region.
         """
         n = self._sector_grid_n
-        assert near_mask.shape == (n, n) and mid_mask.shape == (n, n), \
+        assert near_mask.shape == (n, n) and mid_mask.shape == (n, n) and far_mask.shape == (n, n), \
             f"hotspot region LUT shape must be ({n},{n}) to match the current grid resolution"
         assert not (near_mask & mid_mask).any(), "near_mask/mid_mask must be mutually exclusive"
+        assert not (near_mask & far_mask).any(), "near_mask/far_mask must be mutually exclusive"
+        assert not (mid_mask & far_mask).any(), "mid_mask/far_mask must be mutually exclusive"
         self._hotspot_region_lut_near = near_mask
         self._hotspot_region_lut_mid = mid_mask
+        self._hotspot_region_lut_far = far_mask
 
     def hotspot_region_membership(self, sector_idx: int, xy: np.ndarray) -> dict:
         """Classify xy [N, 2] using the sector rhombus and calibrated region lookup.
@@ -371,10 +392,82 @@ class CellularTopology:
         i_idx = np.clip(np.floor(alpha * n).astype(int), 0, n - 1)
         j_idx = np.clip(np.floor(beta * n).astype(int), 0, n - 1)
         near = inside & self._hotspot_region_lut_near[i_idx, j_idx]
-        mid = inside & ~near & self._hotspot_region_lut_mid[i_idx, j_idx]
-        far = inside & ~near & ~mid
+        mid = inside & self._hotspot_region_lut_mid[i_idx, j_idx]
+        far = inside & self._hotspot_region_lut_far[i_idx, j_idx]
         # Combined region for callers using a near_mid/far partition.
         near_mid = near | mid
         return dict(alpha=alpha, beta=beta, eta=eta, inside=inside, near=near, mid=mid, far=far,
                     near_mid=near_mid)
 
+    # ==========================================================================
+    # Indoor/outdoor blocks
+    # ==========================================================================
+
+    def build_indoor_outdoor_lut(self, rng: np.random.Generator, grid_points: np.ndarray, ring_cuts: tuple,
+                                 angle_slices: tuple, outdoor_quota: tuple) -> np.ndarray:
+        """Sector-aligned indoor/outdoor blocks, entirely indoor or entirely outdoor.
+
+        Each sector is cut into three radial bands (near, mid, far, from ring_cuts) and each band
+        into equal-angle slices over the sector's 120 degrees; one band x slice is one block.
+        Every sector gets exactly outdoor_quota[band] randomly chosen outdoor blocks per band, so
+        every band always has both indoor and outdoor blocks. Blocks tile the whole network (no
+        extent constant); the zone closer than min_dist has no UEs and is labelled indoor.
+
+        :param ring_cuts: (min_dist, near_cut, far_cut) [m] band radii.
+        :param angle_slices: slices per band (near, mid, far).
+        :param outdoor_quota: outdoor blocks per sector in each band; must be below the slice count.
+        :param grid_points: [num_bs, n*n, 2] cell centres from build_sector_rhombus_grid().
+        :output: indoor_mask [num_bs, n, n] bool, n from build_sector_rhombus_grid().
+        """
+        min_d, near_c, far_c = (float(v) for v in ring_cuts)
+        assert 0.0 < min_d < near_c < far_c, f"ring_cuts must satisfy 0 < min < near < far, got {ring_cuts}"
+        assert len(angle_slices) == 3 and len(outdoor_quota) == 3, "angle_slices and outdoor_quota need 3 entries (near, mid, far)"
+        for name, n_sl, q in zip(("near", "mid", "far"), angle_slices, outdoor_quota):
+            assert n_sl >= 2 and 0 <= q < n_sl, f"{name}: outdoor_quota {q} must be in [0, angle_slices={n_sl})"
+        self._block_cuts = (min_d, near_c, far_c)
+        self._block_slices = tuple(int(v) for v in angle_slices)
+        self._block_indoor = np.ones((self.num_bs, 3, max(self._block_slices)), dtype=bool)
+        for s_idx in range(self.num_bs):
+            for band, (n_sl, q) in enumerate(zip(self._block_slices, outdoor_quota)):
+                if q > 0:
+                    self._block_indoor[s_idx, band, rng.choice(n_sl, size=int(q), replace=False)] = False
+        n = self._sector_grid_n
+        indoor_mask = self.block_label(grid_points.reshape(-1, 2)).reshape(self.num_bs, n, n)
+        logger.info("build_indoor_outdoor_lut: sector blocks, slices=%s quota=%s cuts=%s; "
+                   "realized indoor fraction of grid cells=%.3f",
+                   self._block_slices, tuple(outdoor_quota), self._block_cuts, float(indoor_mask.mean()))
+        return indoor_mask
+
+    def _block_coords(self, xy: np.ndarray) -> tuple:
+        """(sector, band, slice) of the block containing each point xy [N, 2].
+
+        A point belongs to its nearest site's hexagon; the sector is the 120 degree wedge around
+        that site's boresights; band -1 marks the zone closer than min_dist. Points outside the
+        network take the nearest site's blocks.
+        """
+        assert hasattr(self, "_block_cuts"), "block lookups need build_indoor_outdoor_lut() first"
+        xy = np.asarray(xy, dtype=float)
+        site_xy = self.site_loc.detach().cpu().numpy()
+        site = np.linalg.norm(xy[:, None, :] - site_xy[None, :, :], axis=-1).argmin(axis=1)
+        d = xy - site_xy[site]
+        r = np.linalg.norm(d, axis=1)
+        yaws = self.bs_orientations[0, :, 0].detach().cpu().numpy().reshape(-1, self.num_sectors_per_site)[site]
+        rel = (np.arctan2(d[:, 1], d[:, 0])[:, None] - yaws + np.pi) % (2 * np.pi) - np.pi
+        k = np.abs(rel).argmin(axis=1)
+        phi = rel[np.arange(len(xy)), k]
+        sector = site * self.num_sectors_per_site + k
+        min_d, near_c, far_c = self._block_cuts
+        band = np.where(r < min_d, -1, np.where(r < near_c, 0, np.where(r < far_c, 1, 2)))
+        n_band = np.array(self._block_slices)[np.clip(band, 0, 2)]
+        sl = np.clip(np.floor((phi + np.pi / 3) / (2 * np.pi / 3) * n_band).astype(int), 0, n_band - 1)
+        return sector, band, sl
+
+    def block_label(self, xy: np.ndarray) -> np.ndarray:
+        """Indoor (True) / outdoor (False) label of the block containing each point xy [N, 2]."""
+        sector, band, sl = self._block_coords(xy)
+        return np.where(band < 0, True, self._block_indoor[sector, np.clip(band, 0, 2), sl])
+
+    def block_ids(self, xy: np.ndarray) -> np.ndarray:
+        """Integer block id [N] for xy [N, 2]; equal ids mean the same block."""
+        sector, band, sl = self._block_coords(xy)
+        return np.where(band < 0, -(sector + 1), (sector * 3 + band) * max(self._block_slices) + sl)

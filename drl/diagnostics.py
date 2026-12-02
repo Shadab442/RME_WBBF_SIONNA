@@ -1,7 +1,7 @@
 """Optional per-sector decision logging for the DRL training loop.
 
 Each row records a pre-decision state, action, immediate reward, and
-post-decision state, plus available policy and oracle diagnostics.
+post-decision state, plus available policy diagnostics.
 async_order records decision order within the interval. Analyze outputs
 with scripts/drl_diagnostics_report.py.
 """
@@ -39,7 +39,6 @@ class DrlDiagnosticsLogger:
                      reward, has_data: bool,
                      next_state=None,
                      decision_info: dict = None,
-                     oracle_action_idx: int = None, oracle_coverage_per_candidate=None,
                      td_losses=None) -> None:
         """Record one sector's decision and its immediate outcome.
 
@@ -49,10 +48,6 @@ class DrlDiagnosticsLogger:
         :param action_before_idx, action_idx: corresponding action-grid indices.
         :param reward, has_data: post-decision reward and transition validity.
         :param decision_info: optional {epsilon, exploratory, q_values} diagnostics.
-        :param oracle_action_idx: best counterfactual action at the pre-decision
-            tilt vector, or None when disabled.
-        :param oracle_coverage_per_candidate: [num_tilts] network coverage with only
-            this sector's tilt varied.
         :param td_losses: optional losses from this sector's training steps this turn.
         """
         row = {
@@ -89,22 +84,6 @@ class DrlDiagnosticsLogger:
             row["q_max"] = None
             row["q_gap"] = None
             row["greedy_action_idx"] = None
-
-        if oracle_action_idx is not None:
-            oc = np.asarray(oracle_coverage_per_candidate, dtype=float)
-            row["oracle_action_idx"] = int(oracle_action_idx)
-            row["mismatch"] = bool(oracle_action_idx != action_idx)
-            row["action_distance"] = int(abs(oracle_action_idx - action_idx))
-            row["oracle_coverage"] = float(oc[oracle_action_idx])
-            row["dqn_coverage"] = float(oc[action_idx])
-            row["oracle_regret"] = row["oracle_coverage"] - row["dqn_coverage"]
-        else:
-            row["oracle_action_idx"] = None
-            row["mismatch"] = None
-            row["action_distance"] = None
-            row["oracle_coverage"] = None
-            row["dqn_coverage"] = None
-            row["oracle_regret"] = None
 
         if td_losses:
             row["td_loss_mean"] = float(np.mean(td_losses))

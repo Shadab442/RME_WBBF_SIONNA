@@ -42,7 +42,7 @@ import matplotlib.cm as cm
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from sionna.phy.channel.tr38901 import AntennaElement, AntennaArray
-from helpers.electrical_downtilt import ElectricalDowntilt
+from helpers.antenna.electrical_downtilt import ElectricalDowntilt
 
 CARRIER_FREQUENCY = 3.5e9
 THETA = torch.linspace(0.01, np.pi - 0.01, 721)

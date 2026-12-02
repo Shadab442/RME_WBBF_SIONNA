@@ -4,13 +4,13 @@ import random
 
 import numpy as np
 
-from drl.base import TiltPolicy
+from drl.base import MultiAgentPolicy
 from helpers.utils import get_logger
 
 logger = get_logger(__name__)
 
 
-class RandomPolicy(TiltPolicy):
+class RandomPolicy(MultiAgentPolicy):
     def __init__(self, num_sectors, num_actions, algorithm_seed=0):
         super().__init__()
         self.num_sectors = num_sectors
@@ -35,7 +35,4 @@ class RandomPolicy(TiltPolicy):
         return actions
 
     def observe(self, observations, actions, rewards, next_observations, terminal, mask=None, training=True):
-        pass
-
-    def save(self, path):
         pass

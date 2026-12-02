@@ -70,7 +70,7 @@ class RepoLogging:
         parser.add_argument("--log-level", choices=list(RepoLogging.LEVELS), default="INFO",
                             help="Logging verbosity (default: INFO).")
         parser.add_argument("--log-level-override", action="append", default=[], metavar="MODULE=LEVEL",
-                            help="Per-module level override, e.g. helpers.kpi_manager=DEBUG. "
+                            help="Per-module level override, e.g. helpers.measurement.kpi_manager=DEBUG. "
                                 "Repeatable for multiple modules.")
 
     @staticmethod
@@ -338,3 +338,9 @@ def save_mobility_animation(cfg, out_dir, topology, position_history, ref_xy_his
     plt.close(fig)
     logger.info(f"Saved: {path}")
     logger.function("save_mobility_animation end")
+
+
+def tilt_grid(start_deg, end_deg, step_deg) -> np.ndarray:
+    """Tilt values start, start+step, ... up to end (inclusive), never beyond end."""
+    grid = np.arange(start_deg, end_deg + step_deg, step_deg)
+    return grid[grid <= end_deg + 1e-9 * abs(step_deg)]

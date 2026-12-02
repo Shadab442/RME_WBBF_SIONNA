@@ -7,8 +7,8 @@ from typing import List
 import numpy as np
 import torch
 
-from .channel_state import LargeScaleState
-from .electrical_downtilt import ElectricalDowntilt
+from ..channel.channel_state import LargeScaleState
+from ..antenna.electrical_downtilt import ElectricalDowntilt
 from helpers.utils import get_logger
 
 logger = get_logger(__name__)
@@ -18,7 +18,7 @@ class KpiManager:
     """Pure function of (channel state, tilt) -> received power/KPIs --
     holds no pooling state of its own.
 
-    :param sector_etilts: One :class:`~helpers.electrical_downtilt.ElectricalDowntilt`
+    :param sector_etilts: One :class:`~helpers.antenna.electrical_downtilt.ElectricalDowntilt`
         per sector, in the same order as the channel model's tx (BS) dimension.
     :param tx_power_w: Total sector transmit power [W].
     :param noise_power_w: Total-bandwidth noise power [W].
@@ -81,7 +81,7 @@ class KpiManager:
         """Received power [W], numpy. [batch, sector, ue] at current tilts,
         or [tilt, batch, sector, ue] if tilt_values given.
 
-        :param state: A large-scale state (see helpers.channel_state)
+        :param state: A large-scale state (see helpers.channel.channel_state)
         :param tilt_values: candidate downtilts [deg], optional
         """
         logger.function("compute_tilt_sector_ue_rx_power start: tilt_values=%s", tilt_values)
@@ -115,6 +115,10 @@ class KpiManager:
         power_db = 10.0 * np.log10(power_w)
         serving_idx = power_db.argmax(axis=sector_axis)
         if not np.isfinite(sinr_db).all():
+            _bad = np.argwhere(~np.isfinite(sinr_db))
+            raise RuntimeError(f"non-finite SINR: {len(_bad)} values, first at index {_bad[0].tolist()} "
+                               f"(power {power_w[tuple(_bad[0])]!r})")
+        if False:
             logger.warning("_compute_serving_sinr: sinr_db contains %d non-finite value(s)",
                           int((~np.isfinite(sinr_db)).sum()))
         logger.function("_compute_serving_sinr end")
@@ -148,7 +152,8 @@ class KpiManager:
                         ut_loc: np.ndarray = None, edge_percentile: float = None,
                         distance_threshold_m: float = None, overlap_margin_db: float = None,
                         return_counts: bool = False, return_per_neighbor: bool = False,
-                        previous_serving_idx: np.ndarray = None, hysteresis_db: float = None) -> dict:
+                        previous_serving_idx: np.ndarray = None, hysteresis_db: float = None,
+                        overshoot_adjacency: np.ndarray = None) -> dict:
         """Compute serving-sector KPIs, coverage, and optional overshoot statistics.
 
         :param power_w: [batch, sector, ue], or [tilt, batch, sector, ue] when
@@ -161,6 +166,8 @@ class KpiManager:
         :param edge_percentile: optional distance percentile restricting sector
             coverage to its served edge UEs.
         :param distance_threshold_m, overlap_margin_db: both required for overshoot.
+        :param overshoot_adjacency: optional [num_sectors, num_sectors] bool; which sectors count as
+            neighbors for the overshoot ratio. Default: self.sector_adjacency.
         :param return_counts: include coverage and overshoot numerators/denominators.
         :param previous_serving_idx, hysteresis_db: together enable RSRP-hysteresis
             attachment; otherwise use maximum RSRP.
@@ -308,7 +315,7 @@ class KpiManager:
 
                 # Find neighboring sectors of sector i
                 neighbor_ids = np.where(
-                    self.sector_adjacency[i]
+                    (self.sector_adjacency if overshoot_adjacency is None else overshoot_adjacency)[i]
                 )[0]
 
                 # List of UEs served by the neighboring sectors of sector i

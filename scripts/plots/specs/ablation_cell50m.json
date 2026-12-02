@@ -1,0 +1,18 @@
+{
+  "moving_average_window": 50,
+  "x_max": 900,
+  "y_axis": "ue_count",
+  "num_ut": 600,
+  "legend": {"loc": "lower right", "fontsize": 9},
+  "figures": [
+    {
+      "title": "Ablation: 50m vs. 10m spatial grid cell size -- 20% anchor + radio-map, RSRP=-95dBm, tx=30dBm",
+      "out_name": "ablation_cell50m_coverage_vs_time",
+      "series": [
+        {"label": "Original (10m grid cell)", "subdir": "main_rsrp-95_tx30_radio_map", "column": "coverage_drl", "color": "tab:purple"},
+        {"label": "50m grid cell (ablation)", "subdir": "main_cell50m_radio_map", "column": "coverage_drl", "color": "tab:cyan"},
+        {"label": "Adaptive Legacy", "subdir": "main_adaptive_legacy_rsrp-95_tx30", "column": "coverage_adaptive_legacy", "color": "tab:orange"}
+      ]
+    }
+  ]
+}

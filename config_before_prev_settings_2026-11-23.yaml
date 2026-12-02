@@ -1,0 +1,277 @@
+# Base config for the 2026-11-17 comparison (500 UEs, 20 m grid, serving sector for all).
+# Per-run overrides on top of this file:
+#   A  (no radio map, 100% anchors): topology.indoor_gnss_prob: 1.0
+#   C  (no radio map, ~18% anchors): algorithms.drl.include_all_ue_sinr: true  (scope non_anchor)
+#   D  (measurement-only):           algorithms.drl.state_type: measurement_only
+#   RM (radio map, Bayesian soft):   algorithms.drl.non_anchor_region_handling: radio_map
+topology:
+  scenario: uma
+  num_rings: 1
+  num_ut: 500
+
+  # Resolution of the internal near/mid/far + indoor/outdoor grid.
+  spatial_grid_cell_size_m: 20.0
+
+  # Minimum UE distance from any site [m]; overrides the 3GPP scenario value.
+  min_bs_ut_dist_m: 35.0
+
+  # TO DO: 3GPP TR 38.901 UMa/UMi indoor UEs vary height by floor
+  # (h_UT = 3*(n_fl-1) + 1.5, n_fl ~ U[1, N_fl], N_fl ~ U[4,8])
+  ut_height: 1.5                # m
+
+  # Indoor/outdoor & anchor/ non-anchor split per CLUSTER
+
+  # outdoor_ue_ratio: null uses the scenario's 3GPP default
+  outdoor_ue_ratio_override: null
+
+  # Sector-aligned indoor/outdoor blocks: each sector is cut into radial bands (near/mid/far, from
+  # min_bs_ut_dist_m and hotspot_near/far_dist_m) and each band into equal-angle slices; every block is
+  # entirely indoor or entirely outdoor. Every sector gets exactly outdoor_quota outdoor blocks per band.
+  sector_blocks:
+    angle_slices: [3, 6, 8]       # slices in near / mid / far
+    outdoor_quota: [1, 1, 2]      # outdoor blocks per sector in near / mid / far
+
+  # Anchor (location-known) conditioned on cluster's own indoor/outdoor status
+  outdoor_gnss_prob: 1.0
+  indoor_gnss_prob: 0.0
+
+  # Anchor cluster selection mode
+  #   random      -- plain Bernoulli(p) over the whole cluster population.
+  #   balanced    -- budget spreads as evenly as possible across all three.
+  #   mid_prioritized_balanced --  mid clusters draw FIRST from it, then
+  #                  water-filled across near/far only.
+  anchor_selection_mode: mid_prioritized_balanced
+  
+  # Near/mid/far hotspot region definition
+  # "radial" (default): fixed radial-distance cuts from each cell to its own site.
+  region_definition_method: radial   # only "radial" is supported
+
+  # Near/far radial cutoffs [m]
+  hotspot_near_dist_m: 120.0
+  hotspot_far_dist_m: 195.0
+
+antenna:
+  m: 32                       # vertical antenna elements per sector
+  antenna_window: hanning     # "rectangular" or "hanning" 
+  azimuth_offset_deg: 0.0
+
+# Symmetric around 0 (0 = boresight, + = down, - = up)
+downtilt:
+  downtilt_sweep_start_deg: 5
+  downtilt_sweep_end_deg: 15
+  tilt_step_deg: 2
+  # Starting tilt of every sector, for every approach (must be one of the sweep tilts).
+  initial_tilt_deg: 9
+
+channel:
+  carrier_frequency: 3.5e+9     # Hz, n78 FR1 mid-band
+  bs_tx_power_dbm: 30.0
+  channel_bandwidth_prb: 20     # For noise power calculation within SSB PRBs
+  temperature: 290.0            # K
+  noise_figure_db: 9.0
+
+  # force_los: null means 3GPP's stochastic per-link LOS/NLOS draw.
+  # true/false forces LOS/NLOS instead. 
+  force_los: null
+  disable_shadow_fading: false
+  # Keep LOS/NLOS fixed until the UE cluster relocates;
+  # avoids unrealistic LOS fluctuations (default: true).
+  los_state_persistence_enabled: true
+
+kpi:
+  # TO DO: Find threshold values from references
+  coverage_threshold_db: -2.0
+  rsrp_threshold_dbm: -95.0
+
+  sinr_percentiles: [50, 5]
+  ho_mode: a3_hysteresis   # "max_rsrp" | "a3_hysteresis"
+  a3_hysteresis_db: 1.0
+
+mobility:
+  # Shared by EVERY mobility mode 
+  common:
+    num_clusters_per_sector: 10
+    # num_ues_per_cluster: num_ut // (num_bs * num_clusters_per_sector))
+
+    # Per-step random-walk radius for a member's offset from its group's
+    # reference point [m].
+    member_walk_step_m: 1.0
+
+    # TO DO:
+    #   - Improve Hotspot demand based on 3GPP.
+    #   - Try different mobility models
+
+    # Cluster-center mobility models:
+    # hotspot_demand-periodic   : Periodically redistribute clusters across demand regions and adjacent sectors.
+    # hotspot_demand-markov     : Redistribute clusters using independent per-sector Markov transitions.
+    cluster_mobility_mode: hotspot_demand-periodic
+
+  hotspot:
+    # Scatter radius of cluster UEs
+    deviation_radius_m: 20.0
+    # Tangential scatter radius of cluster UEs (None: use radial radius, i.e.
+    # a plain circle -- no ellipse needed once the radius itself fits the margin).
+    deviation_radius_tangential_m: null
+    hotspot_hold_steps: 3
+
+    # [n_near, n_mid, n_far] per sector
+    demand_states:
+      - [5, 1, 4]  # Balanced
+      - [8, 1, 1]  # Near-heavy
+      - [1, 1, 8]  # Far-heavy
+
+    # Markov state transition matrix
+    transition_matrix:
+      - [0.33, 0.33, 0.34]  
+      - [0.33, 0.33, 0.34]  
+      - [0.33, 0.33, 0.34]  
+
+simulation:
+  num_tilt_control_intervals: 1000
+  steady_state_episodes: 50
+  environment_seed: 1
+  # Which algorithm to run: drl or adaptive_legacy. main.py requires --algorithm explicitly.
+  run_algorithms: drl
+
+algorithms:
+  adaptive_legacy:
+    overlap_margin_db: 3.0
+    # Sectors counted as neighbors in the overshoot ratio:
+    #   outer_edges: sectors sharing an outer rhombus side (other sites), at most two; some sectors have none.
+    #   all_sides:   outer sides plus the two same-site sectors (inner sides); every sector has at least two.
+    overshoot_neighbors: all_sides   # "outer_edges" | "all_sides"
+    edge_percentile: 70.0
+    os_threshold: 0.01
+    bc_threshold: 0.6
+    # Controller in this slot (results keep the adaptive_legacy names):
+    #   rule: thresholds on the two KPIs.  clb: contextual linear bandit that learns the decision rule
+    #   from the same KPIs (Vannella et al., IEEE TMC 2024); parameters under algorithms.clb below.
+    controller: rule   # "rule" | "clb"
+
+  # Contextual linear bandit baseline (used when adaptive_legacy.controller: clb).
+  # Context is [1, bad_coverage/bc_threshold, overshoot/os_threshold]; actions are uptilt/downtilt/hold.
+  clb:
+    mode: active                # "active" (epsilon-greedy, refit every interval) | "passive" (learn from a
+                                #  fixed sampling rule for passive_intervals, then freeze and act greedily)
+    reward: kpi                 # "kpi" (w_bc*bad-coverage drop + w_os*overshoot drop) | "coverage" (change in network coverage)
+    w_bc: 0.6
+    w_os: 0.4
+    ridge: 1.0e-3
+    severity_clip: 10.0
+    epsilon_start: 1.0          # active only
+    epsilon_end: 0.05
+    epsilon_decay: 0.995        # per interval
+    passive_intervals: 200      # passive only
+    passive_sampling: random    # passive only: "random" | "rule" (Adaptive Legacy's thresholds)
+  
+  drl:
+    policy_name: dqn     # "dqn" | "random" | "ppo"
+    algorithm_seed: 1
+
+    # state_type:
+    # region_aligned: Own near/mid/far occupancy and SINR percentiles, plus coarse information from 2 neighbors.
+    # cell_aligned: Own fine-grid cell occupancy and median SINR, plus coarse information from 2 neighbors.
+    # measurement_only: Sector-wide SINR percentiles and tilt, plus the same from 2 neighbors.
+    state_type: region_aligned   # "region_aligned" | "cell_aligned" | "measurement_only"
+
+    # Include own and neighbor tilt in region_aligned state
+    state_include_tilt: true
+
+    # non_anchor_region_handling:
+    #   exclude: Exclude non-anchor UEs from regional state features (default).
+    #   radio_map: Infer non-anchor near/far regions using simulator-derived RSRP/SINR statistics.
+    non_anchor_region_handling: exclude   # "exclude" | "radio_map"
+
+    # KDE bandwidths [dB] for the radio-map posteriors (used only when non_anchor_region_handling: radio_map).
+    radio_map_kde_bandwidth_rsrp_db: 2.0
+    radio_map_kde_bandwidth_sinr_db: 2.0
+    radio_map_neighbours: 0
+    non_anchor_inference: bayesian   # "bayesian" | "mahalanobis" | "gmm" | "classifier"
+    # bayesian only: true gives each non-anchor UE entirely to its most probable region (hard), false keeps the soft posterior.
+    bayesian_hard_assignment: false
+    # "once": radio map drawn once per run; "conditioned": rebuilt every interval from UE shadowing.
+    radio_map_build: once            # "once" | "conditioned"
+    gmm_components: 3
+    prior: [0.5, 0.0, 0.5]           # [near, mid, far] prior, sums to 1
+
+    # Sector used for region accounting
+    # "serving" for all current runs; required with bayesian/mahalanobis/gmm radio map
+    # (geographic assigns sectors from true UE position, i.e. needs location).
+    region_sector_mode: serving      # "serving" | "geographic"
+
+    # reward_type:
+    #     "global"        -- total covered-UE count / num_ut 
+    #     "delta_covered" -- the change in network-wide covered-UE count 
+    reward_type: delta_covered
+
+    # Add 3 sector-wide SINR percentiles (p25/p50/p75, serving sector) to the region_aligned state.
+    include_all_ue_sinr: false
+    # Which UEs those 3 values cover: "all" or "non_anchor" (only UEs without known location).
+    all_ue_sinr_scope: non_anchor    # "all" | "non_anchor"
+
+    # "sync": every sector decides at once, off the same resolved power.
+    # "async": sectors decide in sequence 
+    async_schedule: async            # "async" | "sync"
+
+    # Network shared by DQN and PPO
+    network:
+      model: wesn   # "mlp" | "wesn" | "rnn"
+      # MLP hidden layers
+      hidden_sizes: [128, 32]
+      wesn:
+        units: 256
+        connectivity: 0.5
+        spectral_radius: 0.9
+        leaky: 1.0
+        win_len: 16
+        input_res_branch_windowing: true
+      rnn:
+        units: 256
+        win_len: 16
+
+    dqn:
+      learning_rate: 2.5e-4
+      gamma: 0.99
+      episodic: false
+      batch_size: 32
+      replay_capacity: 10000
+      train_steps_per_interval: 1
+      target_update_steps: 200
+      epsilon_start: 1.0
+      epsilon_end: 0.01
+      epsilon_decay_rate: 0.995
+
+    # ppo: PPO with categorical (default) or Gaussian actions (policy_name: ppo only)
+    ppo:
+      tilt_quantization_deg: 0.1  # gaussian only (categorical uses downtilt_sweep_deg)
+      learning_rate: 3.0e-4
+      gamma: 0.99
+      episodic: false
+      gae_lambda: 0.95
+      clip_epsilon: 0.2
+      entropy_coef: 0.01
+      entropy_coef_end: 0.0       # entropy bonus decays as max(end, coef * decay_rate ** decisions)
+      entropy_decay_rate: 1.0     # 1.0 = constant
+      value_coef: 0.5
+      rollout_length: 64
+      epochs_per_update: 4
+      minibatch_size: 32
+      init_log_std: 0.5           # gaussian only
+      # action_dist: "gaussian" (continuous tilt, quantized to tilt_quantization_deg)
+      #   | "categorical" (softmax over the downtilt_sweep_deg tilts, same action set as DQN).
+      action_dist: categorical
+      # critic_mode: "independent" (own-sector critic, trained with its actor)
+      #   | "neighborhood" (own + up to 2 cross-site neighbors' states, one critic per sector)
+      #   | "full" (all sectors' states, one shared critic).
+      # The two centralized modes train critics separately every critic_update_every intervals.
+      critic_mode: independent
+      critic_model: mlp           # centralized modes: "mlp" only for now
+      critic_update_every: 10     # in intervals (num_sectors recorded transitions each)
+      critic_hidden_sizes: null   # centralized critics' MLP hidden layers; null = network.hidden_sizes
+
+    # diagnostics: per-agent experience/Q-value/oracle-comparison logging
+    diagnostics:
+      enabled: true
+      log_q_values: true
+      log_oracle_comparison: true
+      out_subdir: diagnostics

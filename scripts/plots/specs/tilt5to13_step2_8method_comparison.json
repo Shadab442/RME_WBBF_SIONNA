@@ -1,0 +1,23 @@
+{
+  "moving_average_window": 50,
+  "x_max": 999,
+  "y_axis": "ue_count",
+  "num_ut": 600,
+  "legend": {"loc": "lower right", "fontsize": 8},
+  "figures": [
+    {
+      "title": "Tilt grid [5,7,9,11,13] (step=2) -- 8-method comparison",
+      "out_name": "tilt5to13_step2_8method_coverage_vs_time",
+      "series": [
+        {"label": "DRL (100% Anchor)", "subdir": "main_tilt5to13_step2_ignss1", "column": "coverage_drl", "color": "tab:blue"},
+        {"label": "DRL (Radio Map)", "subdir": "main_tilt5to13_step2_radio_map", "column": "coverage_drl", "color": "tab:purple"},
+        {"label": "DRL (No Radio Map)", "subdir": "main_tilt5to13_step2", "column": "coverage_drl", "color": "tab:green"},
+        {"label": "DRL Stateful (100% Anchor)", "subdir": "main_tilt5to13_step2_stateful_ignss1", "column": "coverage_drl", "color": "tab:cyan"},
+        {"label": "DRL Stateful (Radio Map)", "subdir": "main_tilt5to13_step2_stateful_radio_map", "column": "coverage_drl", "color": "tab:pink"},
+        {"label": "DRL Stateful (No Radio Map)", "subdir": "main_tilt5to13_step2_stateful", "column": "coverage_drl", "color": "tab:olive"},
+        {"label": "Adaptive Legacy", "subdir": "main_adaptive_legacy_tilt5to13_step2", "column": "coverage_adaptive_legacy", "color": "tab:orange"},
+        {"label": "Random", "subdir": "main_tilt5to13_step2_random", "column": "coverage_drl", "color": "tab:red"}
+      ]
+    }
+  ]
+}

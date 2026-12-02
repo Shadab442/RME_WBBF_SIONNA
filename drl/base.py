@@ -3,7 +3,7 @@
 from abc import ABC, abstractmethod
 
 
-class TiltPolicy(ABC):
+class MultiAgentPolicy(ABC):
     """Per-sector discrete-action policy contract.
 
     :ivar step_losses: training losses in append order; empty if no training occurs.
@@ -43,7 +43,3 @@ class TiltPolicy(ABC):
 
     def end_episode(self):
         """Optional episode-boundary hook; no-op by default."""
-
-    @abstractmethod
-    def save(self, path):
-        """Persist learned parameters (if any) to path."""

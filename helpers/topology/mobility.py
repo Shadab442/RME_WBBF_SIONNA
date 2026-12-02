@@ -27,221 +27,6 @@ class MobilityModel:
         raise NotImplementedError
 
 
-class ReferencePointGroupMobility(MobilityModel):
-    """Reference Point Group Mobility (Hong, Gerla, Pei & Chiang, 1999).
-
-    Members retain offsets that take small, rejection-sampled random steps
-    around a group reference point. When the reference point jumps, member
-    positions are redrawn. One step corresponds to a tilt-control interval.
-
-    Reference-point modes:
-    - "random": hold for a uniform dwell in [1, waypoint_hold_steps], then
-      jump to a new random destination.
-    - "periodic": cycle through waypoints after each fixed dwell.
-    - "markov": select the next waypoint from the transition matrix.
-
-    Waypoint 0 is the starting reference point. Auto-generated waypoints stay
-    within the home sector and cycle through near/mid/far regions.
-    """
-
-    def __init__(
-        self,
-        ut_loc: torch.Tensor,
-        member_group_idx: torch.Tensor,
-        start_xy_list,
-        deviation_radius: float,
-        member_walk_step: float,
-        topo,
-        generator=None,
-        cluster_mobility_mode: str = "random",
-        num_waypoints: int = None,
-        waypoint_hold_steps: int = None,
-        waypoint_transition_matrix=None,
-        waypoints=None,
-        cluster_home_sector=None,
-        waypoint_min_dist_from_site: float = None,
-    ):
-        """Initialize groups, reference points, and waypoint behavior.
-
-        :param ut_loc: [num_ut, 3] initial member positions [m].
-        :param member_group_idx: [num_ut] member-to-group indices.
-        :param start_xy_list: [num_groups, 2] initial reference points; waypoint 0.
-        :param deviation_radius: maximum member offset [m].
-        :param member_walk_step: per-step offset perturbation radius [m]; zero
-            holds offsets fixed between group transitions.
-        :param topo: CellularTopology for coverage and exclusion constraints.
-        :param cluster_mobility_mode: "random", "periodic", or "markov".
-        :param num_waypoints: waypoint count for periodic/Markov modes.
-        :param waypoint_hold_steps: fixed dwell for periodic/Markov modes, or
-            maximum random dwell for random mode.
-        :param waypoint_transition_matrix: [num_waypoints, num_waypoints]
-            row-stochastic matrix for Markov mode.
-        :param waypoints: optional [num_groups, num_waypoints, 2] coordinates.
-        :param cluster_home_sector: [num_groups] sector indices, required when
-            generating periodic/Markov waypoints automatically.
-        :param waypoint_min_dist_from_site: optional buffered site exclusion
-            distance; defaults to topo.min_bs_ut_dist.
-        """
-        assert cluster_mobility_mode in ("random", "periodic", "markov"), \
-            "cluster_mobility_mode must be 'random', 'periodic' or 'markov'"
-        assert waypoint_hold_steps is not None and waypoint_hold_steps >= 1, \
-            "waypoint_hold_steps (>=1) is required (bounds cluster_mobility_mode='random''s own random " \
-            "per-group dwell, or is the fixed dwell for periodic/markov)"
-        if cluster_mobility_mode in ("periodic", "markov"):
-            assert num_waypoints is not None and num_waypoints >= 2, \
-                "num_waypoints (>=2) is required for periodic/markov cluster_mobility_mode"
-            if waypoints is None:
-                assert cluster_home_sector is not None, \
-                    "cluster_home_sector is required for auto-generated periodic/markov waypoints " \
-                    "(unless explicit waypoints are given)"
-
-        # Initialization
-        self.dtype, self.device, self.generator = ut_loc.dtype, ut_loc.device, generator
-        self.deviation_radius = deviation_radius
-        self.member_walk_step = member_walk_step
-        self.topo = topo
-        self._sampler = UeDropper(topo, self.dtype, self.device, generator)
-        self.member_group_idx = member_group_idx
-        self._members_per_group = torch.bincount(member_group_idx).tolist()
-        self.cluster_mobility_mode = cluster_mobility_mode
-        self.waypoint_min_dist_from_site = (waypoint_min_dist_from_site if waypoint_min_dist_from_site is not None
-                                            else topo.min_bs_ut_dist)
-        self._step_count = 0
-
-        # Reference points
-        self.ref_xy = torch.tensor(start_xy_list, dtype=self.dtype, device=self.device)  # [num_groups, 2]
-        num_groups = self.ref_xy.shape[0]
-        self.hold_counter = torch.zeros(num_groups, dtype=torch.long, device=self.device)
-        self.waypoint_hold_steps = waypoint_hold_steps
-
-        if cluster_mobility_mode == "random":
-            self.hold_duration = torch.randint(1, waypoint_hold_steps + 1, (num_groups,),
-                                               generator=self.generator, device=self.device)
-        else:
-            self.num_waypoints = num_waypoints
-            if cluster_mobility_mode == "markov":
-                matrix = torch.as_tensor(waypoint_transition_matrix, dtype=self.dtype, device=self.device)
-                assert matrix.shape == (num_waypoints, num_waypoints), \
-                    f"waypoint_transition_matrix must be {num_waypoints}x{num_waypoints}, got {tuple(matrix.shape)}"
-                row_sums = matrix.sum(dim=1)
-                assert torch.allclose(row_sums, torch.ones_like(row_sums), atol=1e-6), \
-                    "waypoint_transition_matrix rows must each sum to 1"
-                self.waypoint_transition_matrix = matrix
-            if waypoints is not None:
-                # Clone to avoid modifying the caller's waypoint tensor.
-                self.waypoints = torch.as_tensor(waypoints, dtype=self.dtype, device=self.device).clone()
-                assert self.waypoints.shape == (num_groups, num_waypoints, 2), \
-                    f"waypoints must be [{num_groups}, {num_waypoints}, 2], got {tuple(self.waypoints.shape)}"
-                # Use the starting reference point as waypoint 0.
-                self.waypoints[:, 0, :] = self.ref_xy
-            else:
-                # Sample remaining waypoints in each home sector, cycling through hotspot
-                # regions.
-                home_sector_t = torch.as_tensor(cluster_home_sector, dtype=torch.long, device=self.device)
-                if (home_sector_t < 0).any():
-                    logger.warning("ReferencePointGroupMobility: %d group(s) fell outside every sector's "
-                                  "rhombus -- falling back to sector 0 for those",
-                                  int((home_sector_t < 0).sum()))
-                    home_sector_t = torch.where(home_sector_t < 0, torch.zeros_like(home_sector_t), home_sector_t)
-                self.waypoints = torch.zeros(num_groups, num_waypoints, 2, dtype=self.dtype, device=self.device)
-                self.waypoints[:, 0, :] = self.ref_xy
-                for w in range(1, num_waypoints):
-                    region_type = _HOTSPOT_REGION_TYPES[w % len(_HOTSPOT_REGION_TYPES)]
-                    for sector in torch.unique(home_sector_t).tolist():
-                        idx = (home_sector_t == sector).nonzero(as_tuple=True)[0]
-                        self.waypoints[idx, w, :] = self._sampler.hotspot_region_points(
-                            sector, region_type, idx.numel(), self.deviation_radius,
-                            min_dist_from_site=self.waypoint_min_dist_from_site)
-            self.current_waypoint_idx = torch.zeros(num_groups, dtype=torch.long, device=self.device)
-
-        # Retain member heights across position updates.
-        self._z = ut_loc[:, 2:3].clone()
-
-        super().__init__(ut_loc)
-        logger.info("ReferencePointGroupMobility constructed: num_groups=%d deviation_radius=%.2f "
-                   "cluster_mobility_mode=%s", num_groups, deviation_radius, cluster_mobility_mode)
-
-    def _next_waypoint_idx(self, group_idx: int) -> int:
-        """Select the next waypoint cyclically or from the Markov transition row."""
-        old_idx = int(self.current_waypoint_idx[group_idx])
-        if self.cluster_mobility_mode == "periodic":
-            new_idx = (old_idx + 1) % self.num_waypoints
-        else:
-            probs = self.waypoint_transition_matrix[old_idx]
-            new_idx = int(torch.multinomial(probs, 1, generator=self.generator).item())
-        return new_idx
-
-    def _transition_waypoint(self, group_idx: int) -> None:
-        """Instant hotspot teleport for one "periodic"/"markov" group."""
-        old_idx = int(self.current_waypoint_idx[group_idx])
-        new_idx = self._next_waypoint_idx(group_idx)
-        self.current_waypoint_idx[group_idx] = new_idx
-        self.ref_xy[group_idx] = self.waypoints[group_idx, new_idx]
-        self.hold_counter[group_idx] = 0
-        logger.info("waypoint transition: step=%d cluster_id=%d old_waypoint=%d new_waypoint=%d cluster_center=%s",
-                   self._step_count, group_idx, old_idx, new_idx, self.ref_xy[group_idx].tolist())
-
-    def step(self) -> torch.Tensor:
-        logger.function("ReferencePointGroupMobility.step start")
-        self._step_count += 1
-
-        # Advance reference points whose dwell has expired; mark their members for redraw.
-        self.hold_counter += 1
-        if self.cluster_mobility_mode == "random":
-            due = self.hold_counter >= self.hold_duration
-            for i in due.nonzero(as_tuple=True)[0].tolist():
-                dest = self._sampler.valid_points(torch.zeros(1, 2, dtype=self.dtype, device=self.device),
-                                                  self.topo.default_drop_radius)
-                self.ref_xy[i] = dest[0]
-                self.hold_counter[i] = 0
-                self.hold_duration[i] = torch.randint(1, self.waypoint_hold_steps + 1, (1,),
-                                                      generator=self.generator, device=self.device)[0]
-                logger.info("waypoint transition: step=%d cluster_id=%d new_center=%s",
-                           self._step_count, i, self.ref_xy[i].tolist())
-        else:  # "periodic"/"markov"
-            due = self.hold_counter >= self.waypoint_hold_steps
-            for i in due.nonzero(as_tuple=True)[0].tolist():
-                self._transition_waypoint(i)
-        logger.debug("ReferencePointGroupMobility.step: ref_xy updated for %d groups", self.ref_xy.shape[0])
-
-        # Redraw members of transitioning groups; random-walk the remaining members.
-        ref_per_member = self.ref_xy[self.member_group_idx]
-        member_due = due[self.member_group_idx]
-        xy = torch.empty_like(self.ut_loc[:, :2])
-        fresh_idx = member_due.nonzero(as_tuple=True)[0]
-        if fresh_idx.numel() > 0:
-            xy[fresh_idx] = self._sampler.valid_points(ref_per_member[fresh_idx], self.deviation_radius,
-                                                       min_dist_from_site=self.topo.min_bs_ut_dist)
-        walk_idx = (~member_due).nonzero(as_tuple=True)[0]
-        if walk_idx.numel() > 0:
-            xy[walk_idx] = self._sampler.walk_points(
-                self.ut_loc[walk_idx, :2], ref_per_member[walk_idx], self.deviation_radius,
-                self.member_walk_step, min_dist_from_site=self.topo.min_bs_ut_dist)
-
-        self.ut_loc = torch.cat([xy, self._z], dim=-1)
-        logger.function("ReferencePointGroupMobility.step end")
-        return self.ut_loc
-
-
-def build_sector_biased_transition_matrix(num_states: int, sector_bias, bias_strength: float) -> np.ndarray:
-    """Build [num_bs, num_states, num_states] sector-specific transition matrices.
-
-    Each row assigns bias_strength to the sector's preferred state and splits
-    the remainder equally across other states, independent of the current state.
-
-    :param sector_bias: [num_bs] preferred state indices.
-    :param bias_strength: probability of the preferred state; 1/num_states
-        gives a uniform distribution.
-    """
-    sector_bias = np.asarray(sector_bias, dtype=int)
-    num_bs = len(sector_bias)
-    other_prob = (1.0 - bias_strength) / (num_states - 1)
-    matrix = np.full((num_bs, num_states, num_states), other_prob)
-    for s in range(num_bs):
-        matrix[s, :, sector_bias[s]] = bias_strength
-    return matrix
-
-
 class HotspotDemandMobility(MobilityModel):
     """Move persistent clusters through per-sector near/mid/far demand states.
 
@@ -251,27 +36,40 @@ class HotspotDemandMobility(MobilityModel):
 
     At each transition, randomized network-wide matching assigns clusters to
     their current sector or a cross-site neighbor while preserving sector
-    capacity. Clusters receive region labels from the new demand state, fresh
-    reference points, and redrawn members. Between transitions, members take
-    small random steps around fixed reference points.
+    capacity. Clusters receive region labels from the new demand state, an
+    exact-count indoor/outdoor label (independent of region type), fresh
+    reference points honoring both, and redrawn members. Between transitions,
+    members take small random steps around fixed reference points.
 
     :ivar cluster_sector: [num_clusters] current sector indices.
     :ivar cluster_type: [num_clusters] near/mid/far labels.
+    :ivar cluster_is_indoor: [num_clusters] bool, re-evaluated every transition
+        against topo's indoor/outdoor LUT at the cluster's new reference point.
     :ivar ref_xy: [num_clusters, 2] current reference points.
     :ivar _state_idx: [num_bs] current demand-state indices.
     """
 
     def __init__(self, topo, generator, num_clusters_per_sector: int, num_ues_per_cluster,
                 ut_height: float, deviation_radius: float, member_walk_step: float,
-                hotspot_hold_steps: int, demand_states, state_transition_mode: str = "markov",
-                transition_matrix=None, dtype=None, device=None, deviation_radius_tangential: float = None):
+                hotspot_hold_steps: int, demand_states, outdoor_ratio: float,
+                state_transition_mode: str = "markov",
+                transition_matrix=None, dtype=None, device=None, deviation_radius_tangential: float = None,
+                near_far_cutoffs: tuple = None, mid_always_outdoor: bool = True):
         """Configure hotspot geometry and demand-state transitions.
 
         :param deviation_radius: radial member-scatter semi-axis [m].
         :param deviation_radius_tangential: tangential semi-axis [m]; defaults to
             deviation_radius for circular scatter.
+        :param near_far_cutoffs: (near_dist_m, far_dist_m), required; see
+            UeDropper.hotspot_region_points's own docstring.
         :param demand_states: [num_states, 3] near/mid/far cluster counts; each row
             sums to num_clusters_per_sector.
+        :param outdoor_ratio: target fraction of clusters outdoor per sector, exact-count
+            assigned (see _assign_indoor_within_sector) and re-evaluated at every jump
+            against topo's indoor/outdoor blocks (topo.block_label), independent of
+            near/mid/far region-type assignment.
+        :param mid_always_outdoor: True forces each sector's mid cluster outdoor; False shuffles the
+            outdoor slots over all of a sector's clusters (pre-2026-11-29 behavior).
         :param state_transition_mode: "markov" or "periodic".
         :param transition_matrix: row-stochastic [num_states, num_states] shared
             matrix or [num_bs, num_states, num_states] per-sector matrices.
@@ -287,8 +85,12 @@ class HotspotDemandMobility(MobilityModel):
         self.deviation_radius = deviation_radius
         self.deviation_radius_tangential = (deviation_radius_tangential if deviation_radius_tangential is not None
                                             else deviation_radius)
+        assert near_far_cutoffs is not None, "near_far_cutoffs (near_dist_m, far_dist_m) is required"
+        self.near_far_cutoffs = near_far_cutoffs
         self.member_walk_step = member_walk_step
         self.hotspot_hold_steps = hotspot_hold_steps
+        self.outdoor_ratio = outdoor_ratio
+        self.mid_always_outdoor = mid_always_outdoor
         self.state_transition_mode = state_transition_mode
         # Expose the family/submode name for logging and visualization.
         self.cluster_mobility_mode = f"hotspot_demand-{state_transition_mode}"
@@ -350,8 +152,9 @@ class HotspotDemandMobility(MobilityModel):
         self.cluster_type = np.concatenate(
             [np.repeat(np.array(_HOTSPOT_REGION_TYPES, dtype=object), counts_per_sector[s])
              for s in range(num_bs)])
+        self.cluster_is_indoor = self._assign_indoor_within_sector(self.cluster_sector, self.cluster_type)
 
-        self.ref_xy = self._sample_all_ref_points(self.cluster_sector, self.cluster_type)
+        self.ref_xy = self._sample_all_ref_points(self.cluster_sector, self.cluster_type, self.cluster_is_indoor)
         ref_xy_list = self.ref_xy.tolist()
         ut_loc, member_group_idx = self._sampler.clustered(
             ref_xy_list, num_ues_per_cluster, deviation_radius, ut_height,
@@ -360,6 +163,13 @@ class HotspotDemandMobility(MobilityModel):
         self._z = ut_loc[:, 2:3].clone()
 
         super().__init__(ut_loc)
+        # Initial placement must not put two UEs on the same spot (singular correlation matrix).
+        _xy0 = ut_loc[:, :2]
+        _d0 = torch.cdist(_xy0, _xy0)
+        _d0.fill_diagonal_(float("inf"))
+        if bool((_d0 < 1e-6).any()):
+            _p = (_d0 < 1e-6).nonzero()[0].tolist()
+            raise RuntimeError(f"initial placement: co-located UEs {_p[0]} and {_p[1]} at {_xy0[_p[0]].tolist()}")
         # Report uniform member counts directly, otherwise report their range.
         if isinstance(num_ues_per_cluster, int):
             ues_desc = str(num_ues_per_cluster)
@@ -386,17 +196,24 @@ class HotspotDemandMobility(MobilityModel):
         """Advance each sector cyclically, preserving the initial relative phase offsets."""
         return (current_idx + 1) % self.num_states
 
-    def _sample_all_ref_points(self, cluster_sector: np.ndarray, cluster_type: np.ndarray) -> torch.Tensor:
-        """Sample fresh cluster reference points, batched by sector and region type."""
+    def _sample_all_ref_points(self, cluster_sector: np.ndarray, cluster_type: np.ndarray,
+                               cluster_is_indoor: np.ndarray) -> torch.Tensor:
+        """Sample fresh cluster reference points, batched by sector, region type, and
+        indoor/outdoor label (so each reference point's location honors both)."""
         ref_xy = torch.zeros(self.num_clusters, 2, dtype=self.dtype, device=self.device)
         for s in range(self.topo.num_bs):
             for region_type in _HOTSPOT_REGION_TYPES:
-                idx = np.where((cluster_sector == s) & (cluster_type == region_type))[0]
-                if idx.size == 0:
-                    continue
-                ref_xy[idx] = self._sampler.hotspot_region_points(
-                    s, region_type, idx.size, self.deviation_radius,
-                    tangential_radius=self.deviation_radius_tangential)
+                for want_indoor in (True, False):
+                    idx = np.where((cluster_sector == s) & (cluster_type == region_type)
+                                   & (cluster_is_indoor == want_indoor))[0]
+                    if idx.size == 0:
+                        continue
+                    ref_xy[idx] = self._sampler.hotspot_region_points(
+                        s, region_type, idx.size, self.deviation_radius,
+                        tangential_radius=self.deviation_radius_tangential, want_indoor=want_indoor,
+                        near_far_cutoffs=self.near_far_cutoffs)
+        # A cluster's flag follows the building block its centre actually landed in.
+        cluster_is_indoor[:] = self.topo.block_label(ref_xy.detach().cpu().numpy()[:, :2])
         return ref_xy
 
     def _match_clusters_to_sectors(self) -> np.ndarray:
@@ -454,6 +271,41 @@ class HotspotDemandMobility(MobilityModel):
             new_type[idx[perm]] = type_pattern
         return new_type
 
+    def _assign_indoor_within_sector(self, new_sector: np.ndarray, new_type: np.ndarray) -> np.ndarray:
+        """Assign each sector's exact outdoor count (outdoor_ratio of its clusters).
+
+        Mid clusters are always outdoor. The remaining outdoor slots go to randomly chosen
+        near/far clusters; the rest are indoor. The actual location (hence real indoor/outdoor
+        LUT label) is realized afterward by _sample_all_ref_points's want_indoor-filtered sampling.
+        With mid_always_outdoor False, the outdoor slots are shuffled over all of the sector's clusters.
+        """
+        if not self.mid_always_outdoor:
+            return self._assign_indoor_within_sector_shuffled(new_sector)
+        new_is_indoor = np.ones(self.num_clusters, dtype=bool)
+        for s in range(self.topo.num_bs):
+            idx = np.where(new_sector == s)[0]
+            num_outdoor = idx.size - int(round(idx.size * (1.0 - self.outdoor_ratio)))
+            mid = idx[new_type[idx] == "mid"]
+            others = idx[new_type[idx] != "mid"]
+            assert mid.size <= num_outdoor, \
+                f"sector {s}: {mid.size} mid clusters but only {num_outdoor} outdoor slots"
+            new_is_indoor[mid] = False
+            perm = torch.randperm(others.size, generator=self.generator, device=self.device).cpu().numpy()
+            new_is_indoor[others[perm[:num_outdoor - mid.size]]] = False
+        return new_is_indoor
+
+    def _assign_indoor_within_sector_shuffled(self, new_sector: np.ndarray) -> np.ndarray:
+        """Shuffle each sector's clusters and assign its exact indoor/outdoor count, ignoring region type."""
+        new_is_indoor = np.empty(self.num_clusters, dtype=bool)
+        for s in range(self.topo.num_bs):
+            idx = np.where(new_sector == s)[0]
+            num_indoor = int(round(idx.size * (1.0 - self.outdoor_ratio)))
+            indoor_pattern = np.concatenate([np.ones(num_indoor, dtype=bool),
+                                             np.zeros(idx.size - num_indoor, dtype=bool)])
+            perm = torch.randperm(idx.size, generator=self.generator, device=self.device).cpu().numpy()
+            new_is_indoor[idx[perm]] = indoor_pattern
+        return new_is_indoor
+
     def _member_radial_dir(self) -> torch.Tensor:
         """Return [num_ut, 2] unit vectors from each member's home site to its reference point.
 
@@ -478,21 +330,39 @@ class HotspotDemandMobility(MobilityModel):
             counts_per_sector = self.demand_states[self._state_idx]  # [num_bs, 3]
             new_sector = self._match_clusters_to_sectors()
             new_type = self._assign_types_within_sector(new_sector, counts_per_sector)
-            self.cluster_sector, self.cluster_type = new_sector, new_type
-            self.ref_xy = self._sample_all_ref_points(new_sector, new_type)
+            new_is_indoor = self._assign_indoor_within_sector(new_sector, new_type)
+            self.cluster_sector, self.cluster_type, self.cluster_is_indoor = new_sector, new_type, new_is_indoor
+            self.ref_xy = self._sample_all_ref_points(new_sector, new_type, new_is_indoor)
             logger.debug("HotspotDemandMobility.step: transitioned to per-sector state_idx=%s",
                         self._state_idx.tolist())
             radial_dir = self._member_radial_dir()
             xy = self._sampler.valid_points(self.ref_xy[self.member_group_idx], self.deviation_radius,
                                             min_dist_from_site=float(self.topo.min_bs_ut_dist),
-                                            radial_dir=radial_dir, tangential_radius=self.deviation_radius_tangential)
+                                            radial_dir=radial_dir, tangential_radius=self.deviation_radius_tangential, keep_in_block=True)
         else:
             radial_dir = self._member_radial_dir()
             xy = self._sampler.walk_points(
                 self.ut_loc[:, :2], self.ref_xy[self.member_group_idx], self.deviation_radius,
                 self.member_walk_step, min_dist_from_site=float(self.topo.min_bs_ut_dist),
-                radial_dir=radial_dir, tangential_radius=self.deviation_radius_tangential)
+                radial_dir=radial_dir, tangential_radius=self.deviation_radius_tangential, keep_in_block=True)
 
+        # Co-located UEs make the spatial correlation matrix singular: redraw the later UE of each pair
+        # from its own cluster until no two UEs share a position.
+        ref_per_member = self.ref_xy[self.member_group_idx]
+        for _ in range(50):
+            d = torch.cdist(xy, xy)
+            d.fill_diagonal_(float("inf"))
+            pairs = (d < 1e-6).nonzero()
+            if pairs.numel() == 0:
+                break
+            redo = torch.unique(pairs[:, 1])
+            xy[redo] = self._sampler.valid_points(
+                ref_per_member[redo], self.deviation_radius,
+                min_dist_from_site=float(self.topo.min_bs_ut_dist),
+                radial_dir=radial_dir[redo], tangential_radius=self.deviation_radius_tangential, keep_in_block=True)
+        else:
+            raise RuntimeError("could not separate co-located UEs after 50 redraw rounds")
         self.ut_loc = torch.cat([xy, self._z], dim=-1)
         logger.function("HotspotDemandMobility.step end")
         return self.ut_loc
+
